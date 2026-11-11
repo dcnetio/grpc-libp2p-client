@@ -199,9 +199,11 @@ await grpcClient.Call(
 -   `token`   (`string`): 目标 gRPC 服务端要求的认证信息,在http2头的authorization字段中提交,可以为空。
 -   `protocol` (`string`): 双方协定好的、用于 gRPC 通信的 libp2p 协议 ID。
 
-### `grpcClient.unaryCall(path, payload, timeout)`
+### `grpcClient.unaryCall(path, payload, timeout, signal?)`
 
-用于发起一次性的请求-响应调用。
+用于发起一次性的请求-响应调用。可选 `AbortSignal` 支持取消拨号等待、流打开、握手、发送和响应等待；取消时释放流槽位和事件监听，不关闭其他请求复用的连接。
+
+取消与清理回归测试：`npm run test:unary`。
 
 -   返回: `Promise<Uint8Array>` - 服务端返回的 Protobuf 编码后的字节流。
 
