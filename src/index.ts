@@ -63,6 +63,24 @@ interface CallOptions {
   transportProfile?: TransportProfile;
 }
 
+/** Native gRPC status and trailers, including grpc-status-details-bin. */
+export class GrpcError extends Error {
+  constructor(
+    public readonly code: number,
+    message: string,
+    public readonly metadata: Record<string, string> = {},
+  ) {
+    super(message);
+    this.name = "GrpcError";
+  }
+}
+
+export interface UnaryCallOptions {
+  /** Wait for final status before accepting a message (recommended for auth). */
+  waitForTrailers?: boolean;
+  maxResponseBytes?: number;
+}
+
 interface ConnectionState {
   activeStreams: number;
   maxConcurrentStreams: number;
@@ -105,7 +123,7 @@ export class Libp2pGrpcClient {
     node: Libp2p,
     peerAddr: Multiaddr,
     token: string,
-    protocol?: string
+    protocol?: string,
   ) {
     this.node = node;
     this.peerAddr = peerAddr;
@@ -177,11 +195,11 @@ export class Libp2pGrpcClient {
   private async waitForStreamSlot(
     state: ConnectionState,
     signal?: AbortSignal,
-    timeoutMs: number = dialTimeout
+    timeoutMs: number = dialTimeout,
   ): Promise<void> {
     if (state.maxConcurrentStreams <= 0) {
       throw new Error(
-        "No available HTTP/2 streams: server advertised zero concurrent streams"
+        "No available HTTP/2 streams: server advertised zero concurrent streams",
       );
     }
     if (
@@ -223,7 +241,7 @@ export class Libp2pGrpcClient {
       };
       const onAbort = () => {
         waiter.reject(
-          new Error("Aborted while waiting for available HTTP/2 stream slot")
+          new Error("Aborted while waiting for available HTTP/2 stream slot"),
         );
       };
       if (signal) {
@@ -237,7 +255,7 @@ export class Libp2pGrpcClient {
         timeoutMs > 0
           ? setTimeout(() => {
               waiter.reject(
-                new Error("Timed out waiting for available HTTP/2 stream slot")
+                new Error("Timed out waiting for available HTTP/2 stream slot"),
               );
             }, timeoutMs)
           : undefined;
@@ -251,7 +269,7 @@ export class Libp2pGrpcClient {
     frame: Uint8Array,
     writer: StreamWriter,
     signal?: AbortSignal,
-    timeoutMs: number = DEFAULT_SEND_WINDOW_TIMEOUT
+    timeoutMs: number = DEFAULT_SEND_WINDOW_TIMEOUT,
   ): Promise<void> {
     if (signal?.aborted) {
       throw new Error("Operation aborted");
@@ -261,7 +279,7 @@ export class Libp2pGrpcClient {
       const { conn, stream } = parser.getSendWindows(streamId);
       if (conn < payloadLength || stream < payloadLength) {
         console.debug(
-          `[stream ${streamId}] waiting for send window: need=${payloadLength} conn=${conn} stream=${stream}`
+          `[stream ${streamId}] waiting for send window: need=${payloadLength} conn=${conn} stream=${stream}`,
         );
       }
       try {
@@ -270,7 +288,7 @@ export class Libp2pGrpcClient {
         console.warn(
           `[stream ${streamId}] send window wait failed (${
             (err as Error)?.message ?? err
-          }); continuing best-effort`
+          }); continuing best-effort`,
         );
         const forcedCredit = Math.max(payloadLength, 256 << 10);
         parser.unsafeForceExtendSendWindow(streamId, forcedCredit);
@@ -320,7 +338,9 @@ export class Libp2pGrpcClient {
             };
             try {
               conn.addEventListener("close", removeFromPool, { once: true });
-            } catch { /* ignore event listener registration errors */ }
+            } catch {
+              /* ignore event listener registration errors */
+            }
           }
         }
         return conn;
@@ -368,17 +388,24 @@ export class Libp2pGrpcClient {
       if (ip6) return `[${ip6[1]}]:${ip6[2]}`;
       const dns = addr.match(/\/dns(?:4|6)?\/([.\w-]+)\/tcp\/(\d+)/);
       if (dns) return `${dns[1]}:${dns[2]}`;
-    } catch { /* ignore */ }
-    return 'localhost';
+    } catch {
+      /* ignore */
+    }
+    return "localhost";
   }
 
   async unaryCall(
     method: string,
     requestData: Uint8Array,
-    timeout: number = 30000
+    timeout: number = 30000,
+    signal?: AbortSignal,
+    options: UnaryCallOptions = {},
   ): Promise<Uint8Array> {
     let stream: Stream | null = null;
     let responseData: Uint8Array | null = null;
+    let rpcError: GrpcError | undefined;
+    let statusReceived = false;
+    const maxBytes = options.maxResponseBytes ?? Number.POSITIVE_INFINITY;
     let responseBuffer: Uint8Array[] = []; // 添加缓冲区来累积数据
     let responseDataExpectedLength = -1; // 当前响应的期望长度
     /** 跨 DATA 帧的部分 gRPC 消息头缓冲（当一帧的 payload < 5 字节时积累） */
@@ -389,31 +416,80 @@ export class Libp2pGrpcClient {
     let isResponseComplete = false; // 添加标志来标识响应是否完成
     /** 事件驱动：响应完成时的唤醒函数 */
     let notifyResponseComplete: (() => void) | null = null;
+    const wakeResponse = () => notifyResponseComplete?.();
     let connection: Connection | null = null;
     let state: ConnectionState | null = null;
     let streamSlotAcquired = false;
     // 提升 writer 作用域到 finally 可访问，确保错误路径下也能调用 abort() 清理资源
     let writerRef: StreamWriter | null = null;
+    const abortReason = () => signal?.reason ?? new Error("gRPC call aborted");
+    const checkAborted = () => {
+      if (signal?.aborted) throw abortReason();
+    };
+    // Dialing may be shared by other calls. Cancel this waiter without closing
+    // the pooled connection; a late newStream is aborted separately below.
+    checkAborted();
+    let rejectAbort: (reason: unknown) => void = () => {};
+    const aborted = new Promise<never>((_resolve, reject) => {
+      rejectAbort = reject;
+    });
+    const wait = <T>(operation: Promise<T>): Promise<T> =>
+      signal ? Promise.race([aborted, operation]) : operation;
+    const onAbort = () => {
+      rejectAbort(abortReason());
+      // Wake the response waiter as well, so its timeout is cleared.
+      wakeResponse();
+      if (writerRef) {
+        writerRef.abort("gRPC call aborted");
+      } else if (stream) {
+        try {
+          stream.abort(new Error("gRPC call aborted"));
+        } catch {
+          /* already closed */
+        }
+      }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
       // const stream = await this.node.dialProtocol(this.peerAddr, this.protocol)
-      connection = await this.acquireConnection(false);
+      connection = await wait(this.acquireConnection(false));
+      checkAborted();
       const connectionKey = this.peerAddr.toString();
       state = this.getConnectionState(connection as object);
       try {
-        await this.waitForStreamSlot(state, undefined, timeout);
+        await this.waitForStreamSlot(state, signal, timeout);
+        checkAborted();
         state.activeStreams += 1;
         streamSlotAcquired = true;
       } catch (err) {
         console.warn("[unaryCall] waiting for stream slot failed:", err);
         throw err;
       }
-      stream = await connection.newStream(this.protocol, {
-        maxOutboundStreams: 50,
-        negotiateFully: false,
-      });
+      const activeStream = await wait<Stream>(
+        connection
+          .newStream(this.protocol, {
+            signal,
+            maxOutboundStreams: 50,
+            negotiateFully: false,
+          })
+          .then((opened) => {
+            if (signal?.aborted) {
+              try {
+                opened.abort(new Error("gRPC call aborted"));
+              } catch {
+                /* already closed */
+              }
+              throw abortReason();
+            }
+            return opened;
+          }),
+      );
+      stream = activeStream;
+      checkAborted();
       const streamManager = this.getStreamManagerFor(connection as object);
-      const streamId = await streamManager.getNextAppLevelStreamId();
-      const writer = new StreamWriter(stream, {
+      const streamId = await wait(streamManager.getNextAppLevelStreamId());
+      checkAborted();
+      const writer = new StreamWriter(activeStream, {
         bufferSize: 16 * 1024 * 1024,
       });
       writerRef = writer;
@@ -421,7 +497,7 @@ export class Libp2pGrpcClient {
         writer.addEventListener("backpressure", (e: CustomEvent) => {
           const d = e.detail || {};
           console.warn(
-            `[unary stream ${streamId}] backpressure current=${d.currentSize} avg=${d.averageSize} threshold=${d.threshold}`
+            `[unary stream ${streamId}] backpressure current=${d.currentSize} avg=${d.averageSize} threshold=${d.threshold}`,
           );
         });
         writer.addEventListener("drain", () => {
@@ -430,16 +506,20 @@ export class Libp2pGrpcClient {
         writer.addEventListener("stalled", (e: CustomEvent) => {
           const d = e.detail || {};
           console.warn(
-            `[unary stream ${streamId}] stalled queue=${d.queueSize} drained=${d.drained} since=${d.sinceMs}ms — sending PING`
+            `[unary stream ${streamId}] stalled queue=${d.queueSize} drained=${d.drained} since=${d.sinceMs}ms — sending PING`,
           );
           try {
             const payload = new Uint8Array(8);
             crypto.getRandomValues?.(payload);
             const ping = Http2Frame.createFrame(0x6, 0x0, 0, payload);
             writer.write(ping);
-          } catch { /* ignore ping write errors */ }
+          } catch {
+            /* ignore ping write errors */
+          }
         });
-      } catch { /* ignore addEventListener errors */ }
+      } catch {
+        /* ignore addEventListener errors */
+      }
       const parser = new HTTP2Parser(writer);
       parser.onGoaway = (info) => {
         console.warn("[unaryCall] GOAWAY received from server", info);
@@ -447,12 +527,12 @@ export class Libp2pGrpcClient {
         if (state) {
           this.rejectStreamWaiters(
             state,
-            new Error("Connection received GOAWAY")
+            new Error("Connection received GOAWAY"),
           );
         }
         exitFlag = true;
         errMsg = `GOAWAY received: code=${info.errorCode}`;
-        notifyResponseComplete?.(); // 唤醒等待中的 Promise
+        wakeResponse(); // 唤醒等待中的 Promise
         try {
           connection?.close();
         } catch (err) {
@@ -473,7 +553,7 @@ export class Libp2pGrpcClient {
       responseDataExpectedLength = -1; // 重置期望长度
       responseBuffer = []; // 重置缓冲区
       headerPartialBuffer = []; // 重置跨帧头部缓冲
-      parser.onData = (payload, frameHeader)  => {
+      parser.onData = (payload, frameHeader) => {
         //接收数据
         if (responseDataExpectedLength === -1) {
           //grpc消息头部未读取
@@ -481,10 +561,16 @@ export class Libp2pGrpcClient {
           let effectivePayload = payload;
           if (headerPartialBuffer.length > 0) {
             headerPartialBuffer.push(payload);
-            const totalLen = headerPartialBuffer.reduce((s, c) => s + c.length, 0);
+            const totalLen = headerPartialBuffer.reduce(
+              (s, c) => s + c.length,
+              0,
+            );
             effectivePayload = new Uint8Array(totalLen);
             let off = 0;
-            for (const c of headerPartialBuffer) { effectivePayload.set(c, off); off += c.length; }
+            for (const c of headerPartialBuffer) {
+              effectivePayload.set(c, off);
+              off += c.length;
+            }
             headerPartialBuffer = [];
           }
           //提取gRPC消息头部
@@ -496,8 +582,20 @@ export class Libp2pGrpcClient {
           const lengthBytes = effectivePayload.slice(1, 5); // 消息长度的4字节
           responseDataExpectedLength = new DataView(
             lengthBytes.buffer,
-            lengthBytes.byteOffset
+            lengthBytes.byteOffset,
           ).getUint32(0, false); // big-endian（getUint32 返回无符号整数，结果不会为负）
+          if (
+            responseDataExpectedLength > maxBytes ||
+            (options.waitForTrailers && effectivePayload[0] !== 0)
+          ) {
+            rpcError = new GrpcError(
+              8,
+              "Unsupported or oversized gRPC response",
+            );
+            exitFlag = true;
+            wakeResponse();
+            return;
+          }
           if (responseDataExpectedLength + 5 > effectivePayload.length) {
             // 如果当前 payload 不足以包含完整的 gRPC 消息，缓存数据
             const grpcData = effectivePayload.subarray(5);
@@ -510,21 +608,22 @@ export class Libp2pGrpcClient {
             const grpcData = effectivePayload.slice(5, 5 + msgLen);
             responseBuffer.push(grpcData);
             responseData = grpcData;
-            isResponseComplete = true;
+            isResponseComplete = !options.waitForTrailers;
             responseDataExpectedLength = -1;
-            notifyResponseComplete?.();
+            if (isResponseComplete) wakeResponse();
           }
         } else if (responseDataExpectedLength > 0) {
           //grpc消息头部已读取
           responseDataExpectedLength -= payload.length;
           if (responseDataExpectedLength <= 0) {
             // 超收时截掉多余字节
-            const exactPayload = responseDataExpectedLength < 0
-              ? payload.slice(0, payload.length + responseDataExpectedLength)
-              : payload;
+            const exactPayload =
+              responseDataExpectedLength < 0
+                ? payload.slice(0, payload.length + responseDataExpectedLength)
+                : payload;
             responseBuffer.push(exactPayload);
             responseData = new Uint8Array(
-              responseBuffer.reduce((sum, chunk) => sum + chunk.length, 0)
+              responseBuffer.reduce((sum, chunk) => sum + chunk.length, 0),
             );
             let offset = 0;
             for (const chunk of responseBuffer) {
@@ -532,31 +631,53 @@ export class Libp2pGrpcClient {
               offset += chunk.length;
             }
             responseDataExpectedLength = -1;
-            isResponseComplete = true;
-            notifyResponseComplete?.();
+            isResponseComplete = !options.waitForTrailers;
+            if (isResponseComplete) wakeResponse();
           } else {
             responseBuffer.push(payload); // 还不完整，继续累积
           }
         }
         // END_STREAM 兜底：数据路径已处理大多数情况；此分支仅在边缘情况下触发
-        if (frameHeader && frameHeader.flags & 0x1 && !isResponseComplete) {
+        if (
+          !options.waitForTrailers &&
+          frameHeader &&
+          frameHeader.flags & 0x1 &&
+          !isResponseComplete
+        ) {
           if (responseBuffer.length > 0) {
-            const totalLength = responseBuffer.reduce((sum, c) => sum + c.length, 0);
+            const totalLength = responseBuffer.reduce(
+              (sum, c) => sum + c.length,
+              0,
+            );
             responseData = new Uint8Array(totalLength);
             let offset = 0;
-            for (const chunk of responseBuffer) { responseData.set(chunk, offset); offset += chunk.length; }
+            for (const chunk of responseBuffer) {
+              responseData.set(chunk, offset);
+              offset += chunk.length;
+            }
           } else {
             responseData = new Uint8Array(0);
           }
           isResponseComplete = true;
-          notifyResponseComplete?.();
+          wakeResponse();
         }
       };
       parser.onEnd = () => {
+        if (
+          options.waitForTrailers &&
+          !rpcError &&
+          (!statusReceived || responseData === null)
+        ) {
+          rpcError = new GrpcError(
+            2,
+            "Missing gRPC status or response message",
+          );
+          exitFlag = true;
+        }
         // 流结束时若响应未标记完成（空响应 / 纯 trailers），强制标记并唤醒等待者
         if (!isResponseComplete) {
           isResponseComplete = true;
-          notifyResponseComplete?.();
+          wakeResponse();
         }
       };
       parser.onSettings = () => {
@@ -566,43 +687,65 @@ export class Libp2pGrpcClient {
       };
       parser.onHeaders = (headers) => {
         const plainHeaders = hpack.decodeHeaderFields(headers);
-        if (plainHeaders.get("grpc-status") === "0") {
-          // 成功状态
-        } else if (plainHeaders.get("grpc-status") !== undefined) {
-          exitFlag = true;
-          errMsg = decodeGrpcMessage(plainHeaders.get("grpc-message") || "") || "gRPC call failed";
-          notifyResponseComplete?.(); // 唤醒等待中的 Promise
+        const status = plainHeaders.get("grpc-status");
+        if (status !== undefined) {
+          statusReceived = true;
+          if (status !== "0") {
+            let message =
+              plainHeaders.get("grpc-message") || "gRPC call failed";
+            try {
+              message = decodeURIComponent(message);
+            } catch {
+              /* keep malformed message */
+            }
+            const code = Number(status);
+            rpcError = new GrpcError(
+              Number.isInteger(code) && code > 0 && code <= 16 ? code : 2,
+              message,
+              Object.fromEntries(plainHeaders),
+            );
+            exitFlag = true;
+            wakeResponse();
+          }
         }
       };
       // 启动后台流处理，捕获任何异步错误
-      parser.processStream(stream).catch((error: unknown) => {
+      parser.processStream(activeStream).catch((error: unknown) => {
         // 若响应已完整收到（isResponseComplete=true），后置的网络层错误属于正常的
         // 连接拆除过程（如服务端 RST、连接关闭），不影响已成功的调用结果，静默忽略。
         // 若响应尚未完成，才记录错误并唤醒等待者，触发超时/错误路径。
         if (!isResponseComplete) {
-          console.error('Error in processStream:', error);
+          console.error("Error in processStream:", error);
           exitFlag = true;
           if (!errMsg) {
-            errMsg = error instanceof Error ? error.message : 'Stream processing failed';
+            errMsg =
+              error instanceof Error
+                ? error.message
+                : "Stream processing failed";
           }
-          notifyResponseComplete?.(); // 流处理异常也需唤醒等待者
+          wakeResponse(); // 流处理异常也需唤醒等待者
         }
       });
-      
+
       // 握手
       const preface = Http2Frame.createPreface();
-      await writer.write(preface);
+      await wait(writer.write(preface));
+      checkAborted();
       // 发送Settings请求
       const settingFrme = Http2Frame.createSettingsFrame();
-      await writer.write(settingFrme);
+      await wait(writer.write(settingFrme));
+      checkAborted();
       // 等待对端 SETTINGS 或 ACK，择一即可，避免偶发握手竞态
       // 注意：未胜出的 promise 内部有超时定时器，它们最终会 reject。
       // 必须绑定 .catch(…) 消除错误，否则在 Node.js 新版本中会导致 UnhandledPromiseRejection 崩溃。
-      await Promise.race([
-        parser.waitForPeerSettings(1000).catch(() => {}),
-        parser.waitForSettingsAck().catch(() => {}),
-        new Promise<void>((res) => setTimeout(res, 300)),
-      ]);
+      await wait(
+        Promise.race([
+          parser.waitForPeerSettings(1000).catch(() => {}),
+          parser.waitForSettingsAck().catch(() => {}),
+          new Promise<void>((res) => setTimeout(res, 300)),
+        ]),
+      );
+      checkAborted();
       // 即使未等到，也继续；多数实现会随后发送
       // 创建头部帧
       const headerFrame = Http2Frame.createHeadersFrame(
@@ -610,53 +753,73 @@ export class Libp2pGrpcClient {
         method,
         true,
         this.token,
-        this.getAuthority()
+        this.getAuthority(),
       );
-      await writer.write(headerFrame);
+      await wait(writer.write(headerFrame));
+      checkAborted();
       // 直接按帧大小分片发送（保持与之前一致的稳定路径）
       const dataFrames = Http2Frame.createDataFrames(
         streamId,
         requestData,
-        true
+        true,
       );
       const frameSendTimeout =
         timeout > 0 ? timeout : DEFAULT_SEND_WINDOW_TIMEOUT;
       for (const df of dataFrames) {
-        await this.sendFrameWithFlowControl(
-          parser,
-          streamId,
-          df,
-          writer,
-          undefined,
-          frameSendTimeout
+        await wait(
+          this.sendFrameWithFlowControl(
+            parser,
+            streamId,
+            df,
+            writer,
+            signal,
+            frameSendTimeout,
+          ),
         );
+        checkAborted();
       }
       // 等待 responseData 不为空，或超时（事件驱动，不轮询）
-      await new Promise<void>((resolve, reject) => {
-        if (isResponseComplete || exitFlag) { resolve(); return; }
-        const t = setTimeout(() => {
-          notifyResponseComplete = null;
-          reject(new Error("gRPC response timeout"));
-        }, timeout);
-        notifyResponseComplete = () => {
-          clearTimeout(t);
-          notifyResponseComplete = null;
-          resolve();
-        };
-      });
+      await wait(
+        new Promise<void>((resolve, reject) => {
+          if (signal?.aborted) {
+            reject(abortReason());
+            return;
+          }
+          if (isResponseComplete || exitFlag) {
+            resolve();
+            return;
+          }
+          const t = setTimeout(() => {
+            notifyResponseComplete = null;
+            reject(new Error("gRPC response timeout"));
+          }, timeout);
+          notifyResponseComplete = () => {
+            clearTimeout(t);
+            notifyResponseComplete = null;
+            resolve();
+          };
+        }),
+      );
+      checkAborted();
       try {
-        await writer.flush(timeout);
-      } catch { /* ignore flush errors */ }
-      await writer.end();
+        await wait(writer.flush(timeout));
+      } catch {
+        /* ignore flush errors */
+      }
+      checkAborted();
+      await wait(writer.end());
+      checkAborted();
     } catch (err) {
       console.error("unaryCall error:", err);
       throw err;
     } finally {
+      signal?.removeEventListener("abort", onAbort);
+      wakeResponse();
       // 必须先 abort writer（立即强制停止 pushable + stream），再 close stream。
       // 若顺序颠倒：stream.close() 会等待服务端半关闭确认，网络异常时永久挂住，
       // 导致 writer.abort() 永远不执行 → watchdog 定时器 / pushable 泄漏。
       // writer.abort() 内部幂等，成功路径下 writer.end() 已调用 cleanup()，安全。
-      writerRef?.abort('unaryCall cleanup');
+      writerRef?.abort("unaryCall cleanup");
       if (stream) {
         try {
           await stream.close();
@@ -670,7 +833,7 @@ export class Libp2pGrpcClient {
       }
     }
     if (exitFlag) {
-      throw new Error(errMsg);
+      throw rpcError ?? new Error(errMsg);
     }
     if (!responseData) {
       responseData = new Uint8Array();
@@ -703,7 +866,7 @@ export class Libp2pGrpcClient {
     onEndCallback?: () => void,
     onErrorCallback?: (error: unknown) => void,
     context?: { signal?: AbortSignal },
-    options?: CallOptions
+    options?: CallOptions,
   ) {
     // 创建内部AbortController用于控制操作
     const internalController = new AbortController();
@@ -742,7 +905,9 @@ export class Libp2pGrpcClient {
       }
 
       // 监听外部的abort事件（保存引用以便后续移除，防止内存泄漏）
-      contextAbortHandler = () => { cancelOperation(); };
+      contextAbortHandler = () => {
+        cancelOperation();
+      };
       context.signal.addEventListener("abort", contextAbortHandler);
     }
 
@@ -779,7 +944,10 @@ export class Libp2pGrpcClient {
         if (msgChunks.length === 1) return msgChunks[0];
         const out = new Uint8Array(msgTotalLen);
         let off = 0;
-        for (const c of msgChunks) { out.set(c, off); off += c.length; }
+        for (const c of msgChunks) {
+          out.set(c, off);
+          off += c.length;
+        }
         return out;
       };
       const hpack = new HPACK();
@@ -802,18 +970,18 @@ export class Libp2pGrpcClient {
             this.connectionPool.delete(this.peerAddr.toString());
             await this.node.hangUp(this.peerAddr);
             console.warn(
-              "[Call] hangUp existing connection before dialing due to freshConnection=true"
+              "[Call] hangUp existing connection before dialing due to freshConnection=true",
             );
           } catch (err) {
             console.warn(
               "[Call] hangUp failed or not supported, proceeding to dial",
-              err
+              err,
             );
           }
         }
 
         connection = await this.acquireConnection(
-          Boolean(options?.freshConnection)
+          Boolean(options?.freshConnection),
         );
         connectionKey = this.peerAddr.toString();
         state = this.getConnectionState(connection as object);
@@ -822,7 +990,7 @@ export class Libp2pGrpcClient {
             await this.waitForStreamSlot(
               state,
               internalController.signal,
-              timeout
+              timeout,
             );
             state.activeStreams += 1;
             streamSlotAcquired = true;
@@ -845,7 +1013,7 @@ export class Libp2pGrpcClient {
           writer.addEventListener("backpressure", (e: CustomEvent) => {
             const d = e.detail || {};
             console.warn(
-              `[stream ${streamId}] backpressure current=${d.currentSize} avg=${d.averageSize} threshold=${d.threshold}`
+              `[stream ${streamId}] backpressure current=${d.currentSize} avg=${d.averageSize} threshold=${d.threshold}`,
             );
           });
           writer.addEventListener("drain", () => {
@@ -854,16 +1022,20 @@ export class Libp2pGrpcClient {
           writer.addEventListener("stalled", (e: CustomEvent) => {
             const d = e.detail || {};
             console.warn(
-              `[stream ${streamId}] stalled queue=${d.queueSize} drained=${d.drained} since=${d.sinceMs}ms — sending PING`
+              `[stream ${streamId}] stalled queue=${d.queueSize} drained=${d.drained} since=${d.sinceMs}ms — sending PING`,
             );
             try {
               const payload = new Uint8Array(8);
               crypto.getRandomValues?.(payload);
               const ping = Http2Frame.createFrame(0x6, 0x0, 0, payload);
               writer!.write(ping);
-            } catch { /* ignore ping write errors */ }
+            } catch {
+              /* ignore ping write errors */
+            }
           });
-        } catch { /* ignore addEventListener errors */ }
+        } catch {
+          /* ignore addEventListener errors */
+        }
         const parser = new HTTP2Parser(writer!, {
           compatibilityMode: !useFlowControl,
         });
@@ -875,7 +1047,7 @@ export class Libp2pGrpcClient {
           if (state) {
             this.rejectStreamWaiters(
               state,
-              new Error("Connection received GOAWAY")
+              new Error("Connection received GOAWAY"),
             );
           }
           // reportError 统一完成：标记已报错 + abort + 触发回调（幂等，不会重复触发）
@@ -909,7 +1081,7 @@ export class Libp2pGrpcClient {
               frame,
               writer!,
               internalController.signal,
-              sendWindowTimeout
+              sendWindowTimeout,
             );
           } else {
             if (internalController.signal.aborted) {
@@ -944,15 +1116,21 @@ export class Libp2pGrpcClient {
                 const lengthBytes = flat.slice(1, 5);
                 expectedMessageLength = new DataView(
                   lengthBytes.buffer,
-                  lengthBytes.byteOffset
+                  lengthBytes.byteOffset,
                 ).getUint32(0, false);
               }
 
               // 有完整消息
-              if (expectedMessageLength !== -1 && msgTotalLen >= expectedMessageLength + 5) {
+              if (
+                expectedMessageLength !== -1 &&
+                msgTotalLen >= expectedMessageLength + 5
+              ) {
                 const flat = flattenMsgBuffer();
                 msgChunks = [flat];
-                const completeMessage = flat.slice(5, expectedMessageLength + 5);
+                const completeMessage = flat.slice(
+                  5,
+                  expectedMessageLength + 5,
+                );
                 onDataCallback(completeMessage);
                 // 移除已处理消息，保留剩余
                 const remaining = flat.slice(expectedMessageLength + 5);
@@ -992,14 +1170,14 @@ export class Libp2pGrpcClient {
             reportError(new Error(errMsg));
           }
         };
-      // 启动后台流处理
-      parser.processStream(stream).catch((error: unknown) => {
-        // abort() 触发的清理错误属于预期行为，不打印错误日志，不重复触发回调
-        if (!internalController.signal.aborted) {
-          console.error('Error in processStream:', error);
-          reportError(error);
-        }
-      });
+        // 启动后台流处理
+        parser.processStream(stream).catch((error: unknown) => {
+          // abort() 触发的清理错误属于预期行为，不打印错误日志，不重复触发回调
+          if (!internalController.signal.aborted) {
+            console.error("Error in processStream:", error);
+            reportError(error);
+          }
+        });
 
         // 检查是否已中止
         if (internalController.signal.aborted) {
@@ -1047,7 +1225,7 @@ export class Libp2pGrpcClient {
           method,
           true,
           this.token,
-          this.getAuthority()
+          this.getAuthority(),
         );
         if (mode === "unary" || mode === "server-streaming") {
           await writer.write(headerFrame);
@@ -1073,7 +1251,7 @@ export class Libp2pGrpcClient {
             const dfs0 = Http2Frame.createDataFrames(
               streamId,
               requestData,
-              false
+              false,
             );
             await writeDataFrames(dfs0);
           }
@@ -1095,7 +1273,13 @@ export class Libp2pGrpcClient {
 
           const _notifyBatchDone = () => {
             const ws = batchDoneWaiters.splice(0);
-            for (const fn of ws) { try { fn(); } catch { /* ignore */ } }
+            for (const fn of ws) {
+              try {
+                fn();
+              } catch {
+                /* ignore */
+              }
+            }
           };
 
           const processNextBatch = async () => {
@@ -1108,7 +1292,7 @@ export class Libp2pGrpcClient {
               // 收集当前批次的数据
               currentBatch = processingQueue.splice(
                 0,
-                Math.min(batchSize, processingQueue.length)
+                Math.min(batchSize, processingQueue.length),
               );
 
               if (currentBatch.length > 1) {
@@ -1120,7 +1304,7 @@ export class Libp2pGrpcClient {
                   const frames = Http2Frame.createDataFrames(
                     streamId,
                     item.chunk,
-                    false
+                    false,
                   );
                   await writeDataFrames(frames);
                 }
@@ -1133,7 +1317,7 @@ export class Libp2pGrpcClient {
                 const frames1 = Http2Frame.createDataFrames(
                   streamId,
                   item.chunk,
-                  false
+                  false,
                 );
                 await writeDataFrames(frames1);
                 item.resolve();
@@ -1152,9 +1336,14 @@ export class Libp2pGrpcClient {
               isProcessing = false;
 
               // 如果队列中还有数据，继续处理
-              if (processingQueue.length > 0 && !internalController.signal.aborted) {
+              if (
+                processingQueue.length > 0 &&
+                !internalController.signal.aborted
+              ) {
                 // 直接递归调用（已是 async，自动让出事件循环）
-                processNextBatch().catch((err) => { console.error("Error in processNextBatch:", err); });
+                processNextBatch().catch((err) => {
+                  console.error("Error in processNextBatch:", err);
+                });
               } else {
                 // 队列清空，唤醒等待者
                 _notifyBatchDone();
@@ -1196,7 +1385,7 @@ export class Libp2pGrpcClient {
 
               // 将所有chunks添加到动态处理队列
               const addPromises = chunksToProcess.map((chunk) =>
-                addToQueue(chunk)
+                addToQueue(chunk),
               );
 
               // 等待当前批次的chunks被添加到队列（不等待处理完成）
@@ -1240,12 +1429,19 @@ export class Libp2pGrpcClient {
           // 发送纯 HTTP/2 END_STREAM 信号帧（0 字节 payload），而非带 gRPC 消息头的空消息。
           // createDataFrame 会额外附加 5 字节 gRPC 消息头 [0,0,0,0,0]，服务端会将其解析
           // 为一个长度=0 的额外 gRPC 消息，而不仅仅是流结束信号，可能导致协议混淆。
-          const finalFrame = Http2Frame.createFrame(0x0, 0x01, streamId, new Uint8Array(0));
+          const finalFrame = Http2Frame.createFrame(
+            0x0,
+            0x01,
+            streamId,
+            new Uint8Array(0),
+          );
           await writeFrame(finalFrame);
           // 在结束前尽量冲刷内部队列，避免服务器看到部分数据 + context canceled
           try {
             await writer.flush(timeout);
-          } catch { /* ignore flush errors */ }
+          } catch {
+            /* ignore flush errors */
+          }
           await writer.end();
         }
 
@@ -1308,7 +1504,7 @@ export class Libp2pGrpcClient {
         // 若顺序颠倒：stream.close() 等待服务端半关闭确认，网络异常时永久挂住，
         // writer.abort() 永远不执行 → watchdog / pushable 泄漏。
         // abort() 内部幂等，重复调用安全。
-        writer?.abort('Call cleanup');
+        writer?.abort("Call cleanup");
         if (stream) {
           try {
             await stream.close();
@@ -1321,13 +1517,18 @@ export class Libp2pGrpcClient {
           try {
             // 通过 libp2p 连接管理器关闭到该 peer 的连接
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const conns = (this.node as any).getConnections?.(this.peerAddr as any) || [];
+            const conns =
+              (this.node as any).getConnections?.(this.peerAddr as any) || [];
             for (const c of conns) {
               try {
                 await c.close?.();
-              } catch { /* ignore close errors */ }
+              } catch {
+                /* ignore close errors */
+              }
             }
-          } catch { /* ignore connection cleanup errors */ }
+          } catch {
+            /* ignore connection cleanup errors */
+          }
         }
         if (streamSlotAcquired && state) {
           state.activeStreams = Math.max(0, state.activeStreams - 1);

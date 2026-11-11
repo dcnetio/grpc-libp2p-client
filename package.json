@@ -46,6 +46,7 @@
     "lint": "eslint --ext .js,.jsx,.ts,.tsx src/",
     "build:w": "rollup -c -w",
     "build": "rollup -c",
+    "test:unary": "node --test tests/unary-cancellation.test.mjs",
     "test": "echo \"Error: no test specified\" && exit 1",
     "dev": "nodemon --watch ./ --ext ts,tsx,js,jsx,json --ignore 'src/**/*.test.ts' --exec 'npx yalc push'"
   },

@@ -1,0 +1,235 @@
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { getEventListeners } from "node:events";
+import ts from "typescript";
+
+// Exercise the real call lifecycle with deterministic transport boundaries.
+// Type-only libp2p dependencies disappear during transpilation.
+const source = await readFile(new URL("../src/index.ts", import.meta.url), "utf8");
+const { outputText } = ts.transpileModule(source, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+});
+const code = outputText.replace(/import \{ (HTTP2Parser|StreamWriter|Http2Frame|HPACK) \} from [^;]+;/g,
+  "const { $1 } = globalThis.__unaryTransport;");
+const deferred = () => {
+  let resolve;
+  const promise = new Promise(r => { resolve = r; });
+  return { promise, resolve };
+};
+const tick = () => new Promise(resolve => setImmediate(resolve));
+let harness;
+globalThis.__unaryTransport = {
+  HPACK: class { decodeHeaderFields(headers) { return headers ?? new Map(); } },
+  Http2Frame: {
+    createPreface: () => new Uint8Array(),
+    createSettingsFrame: () => new Uint8Array(),
+    createHeadersFrame: () => new Uint8Array(),
+    createDataFrames: () => [new Uint8Array(10)],
+  },
+  StreamWriter: class {
+    constructor(stream) { this.stream = stream; this.h = harness; this.h.writer = this; }
+    addEventListener() {}
+    async write() { this.h.writes++; }
+    async flush() {}
+    async end() {}
+    abort() {
+      if (!this.aborted) { this.aborted = true; this.stream.abort(); }
+    }
+  },
+  HTTP2Parser: class {
+    constructor() { this.h = harness; this.h.parser = this; }
+    registerOutboundStream() {}
+    async processStream() {
+      if (this.h.success) queueMicrotask(() => this.onData(new Uint8Array([0, 0, 0, 0, 1, 42]), {}));
+    }
+    waitForPeerSettings() {
+      this.h.handshake.resolve();
+      return this.h.holdHandshake ? this.h.held.promise : Promise.resolve();
+    }
+    waitForSettingsAck() { return this.h.holdHandshake ? this.h.held.promise : Promise.resolve(); }
+    getSendWindows() { return { conn: 100, stream: 100 }; }
+    waitForSendWindow() {
+      this.h.flow.resolve();
+      return this.h.holdFlow ? this.h.held.promise : Promise.resolve();
+    }
+    consumeSendWindow() { this.h.sent.resolve(); }
+  },
+};
+const temp = await mkdtemp(join(tmpdir(), "grpc-unary-test-"));
+const modulePath = join(temp, "client.mjs");
+await writeFile(modulePath, code);
+const { Libp2pGrpcClient, GrpcError } = await import(pathToFileURL(modulePath).href);
+after(async () => {
+  delete globalThis.__unaryTransport;
+  await rm(temp, { recursive: true, force: true });
+});
+
+function setup() {
+  const h = {
+    dials: 0, opens: 0, writes: 0, aborts: 0, closes: 0,
+    held: deferred(), dialing: deferred(), opening: deferred(), handshake: deferred(), flow: deferred(), sent: deferred(),
+  };
+  h.stream = { abort() { h.aborts++; }, async close() { h.closes++; } };
+  h.connection = {
+    status: "open", addEventListener() {},
+    async newStream(_protocol, options) {
+      h.opens++;
+      h.opening.resolve();
+      h.streamSignal = options.signal;
+      return h.holdOpen ? h.held.promise : h.stream;
+    },
+  };
+  h.client = new Libp2pGrpcClient({ async dial() {
+    h.dials++; h.dialing.resolve();
+    return h.holdDial ? h.held.promise : h.connection;
+  } }, { toString: () => "/ip4/127.0.0.1/tcp/1234" }, "token");
+  harness = h;
+  return h;
+}
+const call = (h, signal, timeout = 1000) => h.client.unaryCall("/test/Login", new Uint8Array([1]), timeout, signal);
+
+test("pre-cancelled calls never dial", async () => {
+  const h = setup();
+  const c = new AbortController(); c.abort(new Error("cancelled before dial"));
+  await assert.rejects(call(h, c.signal), /cancelled before dial/);
+  assert.equal(h.dials, 0);
+  assert.equal(getEventListeners(c.signal, "abort").length, 0);
+});
+
+test("cancellation while dialing returns promptly and preserves the shared connection", async () => {
+  const h = setup(); h.holdDial = true;
+  const c = new AbortController();
+  const pending = call(h, c.signal);
+  await h.dialing.promise;
+  c.abort(new Error("cancelled during dial"));
+  await assert.rejects(pending, /cancelled during dial/);
+  h.held.resolve(h.connection);
+  await tick();
+  assert.equal(h.opens, 0);
+  h.success = true;
+  assert.deepEqual(await call(h), new Uint8Array([42]));
+  assert.equal(h.dials, 1);
+});
+
+test("cancelled stream-slot waiters release their listener without consuming a slot", async () => {
+  const h = setup();
+  const state = h.client.getConnectionState(h.connection);
+  state.activeStreams = 1; state.maxConcurrentStreams = 1;
+  const c = new AbortController();
+  const pending = call(h, c.signal);
+  await tick();
+  assert.equal(state.waiters.length, 1);
+  c.abort();
+  await assert.rejects(pending, /abort/i);
+  assert.equal(state.waiters.length, 0);
+  assert.equal(state.activeStreams, 1);
+  assert.equal(getEventListeners(c.signal, "abort").length, 0);
+});
+
+test("streams that finish opening after cancellation are aborted", async () => {
+  const h = setup(); h.holdOpen = true;
+  const c = new AbortController();
+  const pending = call(h, c.signal);
+  await h.opening.promise;
+  c.abort(new Error("cancelled while opening"));
+  await assert.rejects(pending, /cancelled while opening/);
+  assert.equal(h.client.getConnectionState(h.connection).activeStreams, 0);
+  h.held.resolve(h.stream);
+  await tick();
+  assert.equal(h.aborts, 1);
+  assert.equal(h.streamSignal, c.signal);
+});
+
+for (const stage of ["handshake", "flow", "response"]) {
+  test(`cancellation during ${stage} cleans up and prevents later writes`, async () => {
+    const h = setup();
+    h.holdHandshake = stage === "handshake";
+    h.holdFlow = stage === "flow";
+    const c = new AbortController();
+    const pending = call(h, c.signal);
+    await (stage === "response" ? h.sent.promise : h[stage].promise);
+    await tick();
+    c.abort(new Error(`cancelled during ${stage}`));
+    await assert.rejects(pending, new RegExp(`cancelled during ${stage}`));
+    const writes = h.writes;
+    h.held.resolve();
+    await tick();
+    assert.equal(h.writes, writes);
+    assert.equal(h.aborts, 1);
+    assert.equal(h.closes, 1);
+    assert.equal(h.client.getConnectionState(h.connection).activeStreams, 0);
+    assert.equal(getEventListeners(c.signal, "abort").length, 0);
+  });
+}
+
+test("successful calls remove cancellation listeners and remain compatible without a signal", async () => {
+  const h = setup(); h.success = true;
+  const c = new AbortController();
+  assert.deepEqual(await call(h, c.signal), new Uint8Array([42]));
+  assert.equal(getEventListeners(c.signal, "abort").length, 0);
+  const aborts = h.aborts;
+  c.abort();
+  assert.equal(h.aborts, aborts);
+  assert.deepEqual(await call(h), new Uint8Array([42]));
+});
+
+test("response timeouts clean up the stream and cancellation listener", async () => {
+  const h = setup();
+  const c = new AbortController();
+  await assert.rejects(call(h, c.signal, 20), /response timeout/);
+  assert.equal(h.closes, 1);
+  assert.equal(h.client.getConnectionState(h.connection).activeStreams, 0);
+  assert.equal(getEventListeners(c.signal, "abort").length, 0);
+});
+
+
+test("strict unary waits for trailers and preserves a non-OK status after DATA", async () => {
+  const h = setup();
+  let finished = false;
+  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined, { waitForTrailers: true });
+  pending.then(() => { finished = true; }, () => { finished = true; });
+  await h.sent.promise;
+  h.parser.onData(new Uint8Array([0, 0, 0, 0, 1, 42]), {});
+  await tick();
+  assert.equal(finished, false, "a message alone is not a successful auth response");
+  h.parser.onHeaders(new Map([["grpc-status", "9"], ["grpc-message", "needs%20funding"], ["grpc-status-details-bin", "CgY="]]));
+  h.parser.onEnd();
+  await assert.rejects(pending, error => {
+    assert.ok(error instanceof GrpcError);
+    assert.equal(error.code, 9);
+    assert.equal(error.message, "needs funding");
+    assert.equal(error.metadata["grpc-status-details-bin"], "CgY=");
+    return true;
+  });
+});
+
+test("strict unary accepts a complete message with OK trailers", async () => {
+  const h = setup();
+  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined, { waitForTrailers: true });
+  await h.sent.promise;
+  h.parser.onData(new Uint8Array([0, 0, 0, 0, 1, 42]), {});
+  h.parser.onHeaders(new Map([["grpc-status", "0"]]));
+  h.parser.onEnd();
+  assert.deepEqual(await pending, new Uint8Array([42]));
+});
+
+test("strict unary rejects a response without final status", async () => {
+  const h = setup();
+  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined, { waitForTrailers: true });
+  await h.sent.promise;
+  h.parser.onData(new Uint8Array([0, 0, 0, 0, 1, 42]), {});
+  h.parser.onEnd();
+  await assert.rejects(pending, error => error.code === 2);
+});
+
+test("strict unary enforces the response size before buffering the body", async () => {
+  const h = setup();
+  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined, { waitForTrailers: true, maxResponseBytes: 16 });
+  await h.sent.promise;
+  h.parser.onData(new Uint8Array([0, 0, 0, 1, 0]), {});
+  await assert.rejects(pending, error => error.code === 8);
+});
