@@ -1,5 +1,4 @@
 import type { Frame } from "./types.js";
-import type { Stream } from "@libp2p/interface";
 import { FRAME_TYPES, FRAME_FLAGS } from "./types.js";
 import { Http2Frame } from "./frame.js";
 import { StreamWriter } from "./stream.js";
@@ -37,6 +36,12 @@ export class HTTP2Parser {
   onHeaders?: (headers: Uint8Array, frameHeader: Frame) => void;
   onGoaway?: (info: { lastStreamId?: number; errorCode?: number }) => void;
   onSettingsParsed?: (settings: { maxConcurrentStreams?: number; initialWindowSize?: number }) => void;
+  /**
+   * 收到任意一帧（含 SETTINGS/PING/WINDOW_UPDATE）时回调一次，供上层判断
+   * 「这条流上对端到底有没有说过话」。onSettingsParsed 只在 SETTINGS 带了
+   * maxConcurrentStreams 或窗口变化时才触发，不能拿来当「有无入站帧」的信号。
+   */
+  onAnyFrame?: () => void;
   endFlag: boolean;
   writer: StreamWriter;
   private readonly compatibilityMode: boolean;
@@ -77,6 +82,18 @@ export class HTTP2Parser {
     return out;
   }
 
+  /**
+   * 控制帧一律「发完即忘」：writer.write() 返回 Promise，
+   * 同步 try/catch 捕不到它的 reject，必须显式挂 .catch()。
+   */
+  private _writeControlFrame(frame: Uint8Array, label: string): void {
+    void this.writer.write(frame).catch((err) => {
+      // 流已关闭时写失败属于正常收尾，不作为错误上报
+      if (this.writer.aborted) return;
+      console.error(`[HTTP2] Error sending ${label}:`, err);
+    });
+  }
+
   /** 唤醒所有发送窗口等待者 */
   private _wakeWindowWaiters() {
     const ws = this.sendWindowWaiters.splice(0);
@@ -84,7 +101,7 @@ export class HTTP2Parser {
   }
 
   // 持续处理流数据
-  async processStream(stream: Stream) {
+  async processStream(stream: AsyncIterable<unknown>) {
     try {
       // libp2p v3: Stream 实现了 AsyncIterable
       for await (const chunk of stream) {
@@ -114,17 +131,23 @@ export class HTTP2Parser {
         // 预期的主动清理，无需 re-throw，.catch in index.ts 不需要处理它
         return;
       }
-      console.error("Error processing stream:", error);
+      // The caller owns error reporting. Logging here and then rethrowing
+      // produces duplicate console errors, including expected local aborts.
       throw error;
     }
   }
 
   // 处理单个数据块 — 分段列表追加，避免每次 O(n) 全量拷贝
-  private _processChunk(chunk: Uint8Array | { subarray(): Uint8Array }): void {
-    // chunk 是 Uint8ArrayList 或 Uint8Array
-    const newData: Uint8Array = 'subarray' in chunk && typeof chunk.subarray === 'function'
-      ? chunk.subarray()
-      : (chunk as Uint8Array);
+  private _processChunk(chunk: unknown): void {
+    // Uint8Array and Uint8ArrayList both expose subarray(). Validate the
+    // transport value at runtime instead of coupling to one libp2p type copy.
+    const chunkWithSubarray = chunk as {
+      subarray?: (begin?: number, end?: number) => Uint8Array
+    } | null;
+    if (typeof chunkWithSubarray?.subarray !== "function") {
+      throw new TypeError("Received an invalid libp2p stream chunk");
+    }
+    const newData = chunkWithSubarray.subarray();
 
     // 追加到分段列表，O(1)，不拷贝历史数据
     if (newData.length > 0) {
@@ -149,7 +172,7 @@ export class HTTP2Parser {
         readOffset += 24;
         // 发送SETTINGS帧
         const settingFrame = Http2Frame.createSettingsFrame();
-        this.writer.write(settingFrame);
+        this._writeControlFrame(settingFrame, "SETTINGS frame");
         continue;
       }
 
@@ -311,6 +334,13 @@ export class HTTP2Parser {
 
   // 处理单个帧
   async _handleFrame(frameHeader: Frame, frameData: Uint8Array) {
+    if (this.onAnyFrame) {
+      try {
+        this.onAnyFrame();
+      } catch (err) {
+        console.error('Error handling onAnyFrame callback:', err);
+      }
+    }
     switch (frameHeader.type) {
       case FRAME_TYPES.SETTINGS:
         if ((frameHeader.flags & FRAME_FLAGS.ACK) === FRAME_FLAGS.ACK) {
@@ -390,25 +420,21 @@ export class HTTP2Parser {
         // 空 DATA 帧（如纯 END_STREAM 帧）length=0，不需要归还窗口。
         const dataLength = frameHeader.length ?? 0;
         if (dataLength > 0) {
-          try {
-            // 更新流级别的窗口
-            if (frameHeader.streamId !== 0) {
-              const streamWindowUpdate = Http2Frame.createWindowUpdateFrame(
-                frameHeader.streamId,
-                dataLength
-              );
-              this.writer.write(streamWindowUpdate);
-            }
-
-            // 更新连接级别的窗口
-            const connWindowUpdate = Http2Frame.createWindowUpdateFrame(
-              0,
+          // 更新流级别的窗口
+          if (frameHeader.streamId !== 0) {
+            const streamWindowUpdate = Http2Frame.createWindowUpdateFrame(
+              frameHeader.streamId,
               dataLength
             );
-            this.writer.write(connWindowUpdate);
-          } catch (err) {
-            console.error("[HTTP2] Error sending window update:", err);
+            this._writeControlFrame(streamWindowUpdate, "stream WINDOW_UPDATE");
           }
+
+          // 更新连接级别的窗口
+          const connWindowUpdate = Http2Frame.createWindowUpdateFrame(
+            0,
+            dataLength
+          );
+          this._writeControlFrame(connWindowUpdate, "connection WINDOW_UPDATE");
         }
         //判断是否是最后一个帧
         if (
@@ -524,12 +550,7 @@ export class HTTP2Parser {
     }
     // 反馈PONG帧
     const pongFrame = Http2Frame.createPongFrame(frameData.slice(9));
-    try {
-      this.writer.write(pongFrame);
-    } catch (error) {
-      console.error("Error sending PONG frame:", error);
-      throw error;
-    }
+    this._writeControlFrame(pongFrame, "PONG frame");
   }
 
   // 等待流结束 — 事件驱动，onEnd 触发时直接唤醒，无 setInterval 轮询

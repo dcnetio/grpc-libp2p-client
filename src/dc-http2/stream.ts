@@ -1,5 +1,17 @@
 import { pushable, Pushable } from 'it-pushable'  
-import type { Stream } from '@libp2p/interface'
+import { createAbortController } from "../abort.js"
+
+/**
+ * The client can be consumed from an application that owns a different
+ * @libp2p/interface installation. Keep this boundary structural so libp2p's
+ * private stream fields do not make otherwise compatible streams unassignable.
+ */
+export interface WritableMessageStream {
+  send(data: Uint8Array): boolean
+  onDrain(options?: { signal?: AbortSignal }): Promise<void>
+  close(options?: { signal?: AbortSignal }): Promise<void>
+  abort(error?: Error): void
+}
 
 interface StreamWriterOptions {  
   /** 分块大小（默认1MB） */  
@@ -31,7 +43,7 @@ export class StreamWriter {
   //private p = pushable({ objectMode: false }) 
   
   private bytesWritten = 0  
-  private abortController = new AbortController()  
+  private abortController = createAbortController()
   
   // 背压控制相关属性  
   private backpressureHistory: number[] = []  
@@ -52,7 +64,7 @@ export class StreamWriter {
   private log?: { trace?: (...args: unknown[]) => void }
 
   constructor(  
-    private stream: Stream,  
+    private stream: WritableMessageStream,
     private options: StreamWriterOptions = {}  
   ) {  
     // 验证 stream 参数
@@ -104,6 +116,10 @@ export class StreamWriter {
   get queueSize() {  
     return this.p._queueSize  
   }  
+
+  get aborted(): boolean {
+    return this.abortController.signal.aborted
+  }
 
   // 智能获取平均队列大小
   private getAverageQueueSize(): number {
@@ -565,4 +581,4 @@ private dispatchEvent(event: CustomEvent) {
     }))  
   }  
    
-}  
+}
