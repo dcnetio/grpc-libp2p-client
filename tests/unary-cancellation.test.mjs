@@ -190,7 +190,7 @@ test("response timeouts clean up the stream and cancellation listener", async ()
 test("strict unary waits for trailers and preserves a non-OK status after DATA", async () => {
   const h = setup();
   let finished = false;
-  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined, { waitForTrailers: true });
+  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined);
   pending.then(() => { finished = true; }, () => { finished = true; });
   await h.sent.promise;
   h.parser.onData(new Uint8Array([0, 0, 0, 0, 1, 42]), {});
@@ -209,7 +209,7 @@ test("strict unary waits for trailers and preserves a non-OK status after DATA",
 
 test("strict unary accepts a complete message with OK trailers", async () => {
   const h = setup();
-  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined, { waitForTrailers: true });
+  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined);
   await h.sent.promise;
   h.parser.onData(new Uint8Array([0, 0, 0, 0, 1, 42]), {});
   h.parser.onHeaders(new Map([["grpc-status", "0"]]));
@@ -219,7 +219,7 @@ test("strict unary accepts a complete message with OK trailers", async () => {
 
 test("strict unary rejects a response without final status", async () => {
   const h = setup();
-  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined, { waitForTrailers: true });
+  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined);
   await h.sent.promise;
   h.parser.onData(new Uint8Array([0, 0, 0, 0, 1, 42]), {});
   h.parser.onEnd();
@@ -228,7 +228,7 @@ test("strict unary rejects a response without final status", async () => {
 
 test("strict unary enforces the response size before buffering the body", async () => {
   const h = setup();
-  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined, { waitForTrailers: true, maxResponseBytes: 16 });
+  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined);
   await h.sent.promise;
   h.parser.onData(new Uint8Array([0, 0, 0, 1, 0]), {});
   await assert.rejects(pending, error => error.code === 8);
