@@ -199,11 +199,24 @@ await grpcClient.Call(
 -   `token`   (`string`): 目标 gRPC 服务端要求的认证信息,在http2头的authorization字段中提交,可以为空。
 -   `protocol` (`string`): 双方协定好的、用于 gRPC 通信的 libp2p 协议 ID。
 
-### `grpcClient.unaryCall(path, payload, timeout, signal?)`
+### `grpcClient.unaryCall(path, payload, timeout, signal?, options?)`
 
 用于发起一次性的请求-响应调用。可选 `AbortSignal` 支持取消拨号等待、流打开、握手、发送和响应等待；取消时释放流槽位和事件监听，不关闭其他请求复用的连接。
 
-取消与清理回归测试：`npm run test:unary`。
+第五个参数 `options` 可省略。登录等需要确认服务端最终状态的请求可以使用以下配置。
+
+```ts
+const bytes = await grpcClient.unaryCall(path, payload, 15000, signal, {
+  waitForTrailers: true,
+  maxResponseBytes: 16 * 1024,
+});
+```
+
+- `waitForTrailers` 默认关闭，收到完整消息即可返回。开启后要求收到一条完整、未压缩的消息和最终的 `grpc-status: 0`。缺失消息或状态时抛出错误码 2。
+- `maxResponseBytes` 是非负安全整数，限制响应消息体的字节数，不含 5 字节消息头。默认不设置额外上限。声明长度超限时直接抛出错误码 8。
+- 客户端收到非零 gRPC 状态时抛出导出的 `GrpcError`，可读取 `code`、解码后的 `message` 和原始 `metadata`。本地连接错误和取消原因仍可为普通 `Error`。
+
+运行 `npm run test:unary` 验证响应校验、取消与资源清理。
 
 -   返回: `Promise<Uint8Array>` - 服务端返回的 Protobuf 编码后的字节流。
 

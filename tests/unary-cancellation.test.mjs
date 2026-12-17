@@ -10,10 +10,10 @@ import ts from "typescript";
 // Exercise the real call lifecycle with deterministic transport boundaries.
 // Type-only libp2p dependencies disappear during transpilation.
 const source = await readFile(new URL("../src/index.ts", import.meta.url), "utf8");
-const { outputText } = ts.transpileModule(source, {
+const transpile = text => ts.transpileModule(text, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
-});
-const code = outputText.replace(/import \{ (HTTP2Parser|StreamWriter|Http2Frame|HPACK) \} from [^;]+;/g,
+}).outputText;
+const code = transpile(source).replace(/import \{ (HTTP2Parser|StreamWriter|Http2Frame|HPACK) \} from [^;]+;/g,
   "const { $1 } = globalThis.__unaryTransport;");
 const deferred = () => {
   let resolve;
@@ -44,6 +44,7 @@ globalThis.__unaryTransport = {
     constructor() { this.h = harness; this.h.parser = this; }
     registerOutboundStream() {}
     async processStream() {
+      this.onAnyFrame?.();
       if (this.h.success) queueMicrotask(() => this.onData(new Uint8Array([0, 0, 0, 0, 1, 42]), {}));
     }
     waitForPeerSettings() {
@@ -61,13 +62,16 @@ globalThis.__unaryTransport = {
 };
 const temp = await mkdtemp(join(tmpdir(), "grpc-unary-test-"));
 const modulePath = join(temp, "client.mjs");
-await writeFile(modulePath, code);
+const abortSource = await readFile(new URL("../src/abort.ts", import.meta.url), "utf8");
+await writeFile(join(temp, "abort.mjs"), transpile(abortSource));
+await writeFile(modulePath, code.replace("./abort.js", "./abort.mjs"));
 const { Libp2pGrpcClient, GrpcError } = await import(pathToFileURL(modulePath).href);
 after(async () => {
   delete globalThis.__unaryTransport;
   await rm(temp, { recursive: true, force: true });
 });
 
+let nodeId = 0;
 function setup() {
   const h = {
     dials: 0, opens: 0, writes: 0, aborts: 0, closes: 0,
@@ -83,7 +87,7 @@ function setup() {
       return h.holdOpen ? h.held.promise : h.stream;
     },
   };
-  h.client = new Libp2pGrpcClient({ async dial() {
+  h.client = new Libp2pGrpcClient({ peerId: `test-${++nodeId}`, async dial() {
     h.dials++; h.dialing.resolve();
     return h.holdDial ? h.held.promise : h.connection;
   } }, { toString: () => "/ip4/127.0.0.1/tcp/1234" }, "token");
@@ -141,7 +145,8 @@ test("streams that finish opening after cancellation are aborted", async () => {
   h.held.resolve(h.stream);
   await tick();
   assert.equal(h.aborts, 1);
-  assert.equal(h.streamSignal, c.signal);
+  assert.equal(h.streamSignal.aborted, true);
+  assert.equal(h.streamSignal.reason, c.signal.reason);
 });
 
 for (const stage of ["handshake", "flow", "response"]) {
@@ -190,7 +195,7 @@ test("response timeouts clean up the stream and cancellation listener", async ()
 test("strict unary waits for trailers and preserves a non-OK status after DATA", async () => {
   const h = setup();
   let finished = false;
-  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined);
+  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined, { waitForTrailers: true });
   pending.then(() => { finished = true; }, () => { finished = true; });
   await h.sent.promise;
   h.parser.onData(new Uint8Array([0, 0, 0, 0, 1, 42]), {});
@@ -209,7 +214,7 @@ test("strict unary waits for trailers and preserves a non-OK status after DATA",
 
 test("strict unary accepts a complete message with OK trailers", async () => {
   const h = setup();
-  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined);
+  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined, { waitForTrailers: true });
   await h.sent.promise;
   h.parser.onData(new Uint8Array([0, 0, 0, 0, 1, 42]), {});
   h.parser.onHeaders(new Map([["grpc-status", "0"]]));
@@ -219,7 +224,7 @@ test("strict unary accepts a complete message with OK trailers", async () => {
 
 test("strict unary rejects a response without final status", async () => {
   const h = setup();
-  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined);
+  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined, { waitForTrailers: true });
   await h.sent.promise;
   h.parser.onData(new Uint8Array([0, 0, 0, 0, 1, 42]), {});
   h.parser.onEnd();
@@ -228,8 +233,72 @@ test("strict unary rejects a response without final status", async () => {
 
 test("strict unary enforces the response size before buffering the body", async () => {
   const h = setup();
-  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined);
+  const pending = h.client.unaryCall("/test/Login", new Uint8Array([1]), 1000, undefined, { waitForTrailers: true, maxResponseBytes: 16 });
   await h.sent.promise;
   h.parser.onData(new Uint8Array([0, 0, 0, 1, 0]), {});
   await assert.rejects(pending, error => error.code === 8);
 });
+
+test("four-argument calls preserve a trailers-only error and decode UTF-8", async () => {
+  const h = setup();
+  const pending = call(h);
+  await h.sent.promise;
+  h.parser.onHeaders(new Map([["grpc-status", "16"], ["grpc-message", encodeURIComponent("凭证已过期")]]));
+  h.parser.onEnd();
+  await assert.rejects(pending, error =>
+    error instanceof Error && error instanceof GrpcError &&
+    error.code === 16 && error.message === "凭证已过期");
+});
+
+test("strict unary accepts a split header and body exactly at the size limit", async () => {
+  const h = setup();
+  const pending = h.client.unaryCall("/test/Login", new Uint8Array(), 1000, undefined,
+    { waitForTrailers: true, maxResponseBytes: 3 });
+  await h.sent.promise;
+  for (const part of [[0], [0, 0], [0, 3, 1], [2], [3]]) {
+    h.parser.onData(Uint8Array.from(part), {});
+  }
+  h.parser.onHeaders(new Map([["grpc-status", "0"]]));
+  h.parser.onEnd();
+  assert.deepEqual(await pending, new Uint8Array([1, 2, 3]));
+});
+
+test("maxResponseBytes also applies without waiting for trailers", async () => {
+  const h = setup();
+  const pending = h.client.unaryCall("/test/Login", new Uint8Array(), 1000, undefined,
+    { maxResponseBytes: 10 });
+  await h.sent.promise;
+  h.parser.onData(new Uint8Array([0, 255]), {});
+  h.parser.onData(new Uint8Array([255, 255, 255]), {});
+  await assert.rejects(pending, error => error instanceof GrpcError && error.code === 8);
+  assert.equal(h.client.getConnectionState(h.connection).activeStreams, 0);
+});
+
+test("strict unary accepts a framed empty protobuf message", async () => {
+  const h = setup();
+  const pending = h.client.unaryCall("/test/Login", new Uint8Array(), 1000, undefined,
+    { waitForTrailers: true, maxResponseBytes: 0 });
+  await h.sent.promise;
+  h.parser.onData(new Uint8Array(5), {});
+  h.parser.onHeaders(new Map([["grpc-status", "0"]]));
+  h.parser.onEnd();
+  assert.deepEqual(await pending, new Uint8Array());
+});
+
+for (const [name, parts, code] of [
+  ["missing message", [], 2],
+  ["truncated body", [[0, 0, 0, 0, 2, 1]], 2],
+  ["extra message", [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]], 2],
+  ["unsupported compression", [[1, 0, 0, 0, 0]], 12],
+]) {
+  test(`strict unary rejects ${name} even with OK status`, async () => {
+    const h = setup();
+    const pending = h.client.unaryCall("/test/Login", new Uint8Array(), 1000, undefined,
+      { waitForTrailers: true });
+    await h.sent.promise;
+    for (const part of parts) h.parser.onData(Uint8Array.from(part), {});
+    h.parser.onHeaders(new Map([["grpc-status", "0"]]));
+    h.parser.onEnd();
+    await assert.rejects(pending, error => error instanceof GrpcError && error.code === code);
+  });
+}

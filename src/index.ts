@@ -7,6 +7,25 @@ import { createAbortController, createAbortError } from "./abort.js";
 
 import type { Multiaddr } from "@multiformats/multiaddr";
 
+/** gRPC 最终状态，保留原始响应头中的附加错误信息。 */
+export class GrpcError extends Error {
+  constructor(
+    public readonly code: number,
+    message: string,
+    public readonly metadata: Record<string, string> = {},
+  ) {
+    super(message);
+    this.name = "GrpcError";
+  }
+}
+
+export interface UnaryCallOptions {
+  /** 收到完整消息后仍等待服务端最终状态。默认沿用收到消息即返回的行为。 */
+  waitForTrailers?: boolean;
+  /** 单条响应消息的字节上限，不含 5 字节 gRPC 消息头。 */
+  maxResponseBytes?: number;
+}
+
 const dialTimeout = 5000; // 5秒
 // 仅用于「打开流」本身，不覆盖对端首字节的等待时间。
 // 发布环境经过公网 WSS/Relay 建流时，协议协商可能明显慢于本地开发节点。
@@ -76,6 +95,31 @@ function isStreamOpenTimeout(error: unknown): boolean {
   const name = String(candidate.name || "");
   const message = String(candidate.message || error);
   return /signal timed out/i.test(message) && /timeout/i.test(name || message);
+}
+
+// 取消单个等待者时，底层拨号或开流可能仍在进行。
+function waitWithSignal<T>(
+  pending: Promise<T>,
+  signal?: AbortSignal,
+  onLateResult?: (value: T) => void,
+): Promise<T> {
+  if (!signal) return pending;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(getAbortError(signal));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+    pending.then(
+      value => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) onLateResult?.(value);
+        else resolve(value);
+      },
+      error => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 /**
@@ -559,12 +603,19 @@ export class Libp2pGrpcClient {
       }
       let stream: Stream;
       try {
-        stream = await connection.newStream(this.protocol, {
+        const opening = connection.newStream(this.protocol, {
           maxOutboundStreams: 50,
           signal: openController.signal,
           negotiateFully: false,
         });
+        stream = await waitWithSignal(opening, openController.signal, lateStream => {
+          try { lateStream.abort(getAbortError(openController.signal)); } catch { /* already closed */ }
+        });
       } catch (err) {
+        if (signal?.aborted) {
+          this.releaseStreamSlot(connection, state);
+          throw getAbortError(signal);
+        }
         // 开流失败的连接不会被 isConnectionReusable 判出来，不摘池就会被后续每一次
         // 调用继续复用，一直超时到用户重进页面为止。
         const reason = `${tag} newStream failed: ${
@@ -757,21 +808,7 @@ export class Libp2pGrpcClient {
           sharedConnectionPool.delete(key);
           void safeCloseConnection(conn);
         } else {
-          if (!signal) return pooled.promise;
-          return await new Promise<Connection>((resolve, reject) => {
-            const onAbort = () => reject(getAbortError(signal));
-            signal.addEventListener("abort", onAbort, { once: true });
-            pooled.promise.then(
-              (connection) => {
-                signal.removeEventListener("abort", onAbort);
-                resolve(connection);
-              },
-              (error) => {
-                signal.removeEventListener("abort", onAbort);
-                reject(error);
-              },
-            );
-          });
+          return waitWithSignal(pooled.promise, signal);
         }
       }
     }
@@ -781,8 +818,9 @@ export class Libp2pGrpcClient {
       () => dialController.abort(new Error("Dial timed out")),
       dialTimeout,
     );
+    // 共享拨号由连接池的超时控制，首个请求取消不能中断其他等待者。
     const abortDial = () => dialController.abort(getAbortError(signal));
-    if (signal) signal.addEventListener("abort", abortDial, { once: true });
+    if (forceNew) signal?.addEventListener("abort", abortDial, { once: true });
 
     const dialPromise = this.node
       .dial(this.peerAddr, { signal: dialController.signal })
@@ -818,14 +856,14 @@ export class Libp2pGrpcClient {
       })
       .finally(() => {
         clearTimeout(dialTimer);
-        if (signal) signal.removeEventListener("abort", abortDial);
+        if (forceNew) signal?.removeEventListener("abort", abortDial);
       });
 
     if (!forceNew) {
       sharedConnectionPool.set(key, { promise: dialPromise });
     }
 
-    return dialPromise;
+    return waitWithSignal(dialPromise, signal);
   }
 
   private getDefaultTransportProfile(mode: CallMode): TransportProfile {
@@ -863,29 +901,39 @@ export class Libp2pGrpcClient {
     requestData: Uint8Array,
     timeout: number = 30000,
     signal?: AbortSignal,
+    options: UnaryCallOptions = {},
   ): Promise<Uint8Array> {
+    const { waitForTrailers = false, maxResponseBytes } = options;
+    if (maxResponseBytes !== undefined &&
+        (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 0)) {
+      throw new RangeError("maxResponseBytes must be a non-negative safe integer");
+    }
+    let rpcError: GrpcError | undefined;
+    let statusOK = false;
     let stream: Stream | null = null;
     let responseData: Uint8Array | null = null;
-    let responseBuffer: Uint8Array[] = []; // 添加缓冲区来累积数据
-    let responseDataExpectedLength = -1; // 当前响应的期望长度
-    /** 跨 DATA 帧的部分 gRPC 消息头缓冲（当一帧的 payload < 5 字节时积累） */
-    let headerPartialBuffer: Uint8Array[] = [];
+    // 消息头可跨 DATA 帧，读满后先检查长度，再收集消息体。
+    const messageHeader = new Uint8Array(5);
+    let headerBytes = 0;
+    let remaining = 0;
+    const responseBuffer: Uint8Array[] = [];
     const hpack = new HPACK();
     let exitFlag = false;
     let errMsg = "";
     let isResponseComplete = false; // 添加标志来标识响应是否完成
     /** 事件驱动：响应完成时的唤醒函数 */
     let notifyResponseComplete: (() => void) | null = null;
+    const failRpc = (error: GrpcError) => {
+      rpcError ??= error;
+      exitFlag = true;
+      notifyResponseComplete?.();
+    };
     let connection: Connection | null = null;
     let state: ConnectionState | null = null;
     let streamSlotAcquired = false;
     // 提升 writer 作用域到 finally 可访问，确保错误路径下也能调用 abort() 清理资源
     let writerRef: StreamWriter | null = null;
     let abortReject: ((error: Error) => void) | null = null;
-    const abortError = (): Error => {
-      const reason = signal?.reason;
-      return reason instanceof Error ? reason : new Error("Operation aborted");
-    };
     const abortPromise = signal
       ? new Promise<never>((_, reject) => {
           abortReject = reject;
@@ -895,21 +943,17 @@ export class Libp2pGrpcClient {
     // handler 避免 Promise 尚未被 race 消费时触发 unhandled rejection。
     void abortPromise?.catch(() => undefined);
     const abortListener = () => {
-      const error = abortError();
+      const error = getAbortError(signal);
       try {
-        writerRef?.abort("unaryCall cancelled");
-      } catch {
-        /* cleanup is best effort */
-      }
-      try {
-        stream?.abort(error);
+        if (writerRef) writerRef.abort("unaryCall cancelled");
+        else stream?.abort(error);
       } catch {
         /* cleanup is best effort */
       }
       abortReject?.(error);
     };
     if (signal) {
-      if (signal.aborted) throw abortError();
+      if (signal.aborted) throw getAbortError(signal);
       signal.addEventListener("abort", abortListener, { once: true });
     }
     try {
@@ -984,94 +1028,59 @@ export class Libp2pGrpcClient {
         }
       };
       parser.registerOutboundStream(streamId);
-      responseDataExpectedLength = -1; // 重置期望长度
-      responseBuffer = []; // 重置缓冲区
-      headerPartialBuffer = []; // 重置跨帧头部缓冲
-      parser.onData = (payload, frameHeader)  => {
-        //接收数据
-        if (responseDataExpectedLength === -1) {
-          //grpc消息头部未读取
-          // 如果有跨帧积累的部分头字节，先与本帧 payload 合并
-          let effectivePayload = payload;
-          if (headerPartialBuffer.length > 0) {
-            headerPartialBuffer.push(payload);
-            const totalLen = headerPartialBuffer.reduce((s, c) => s + c.length, 0);
-            effectivePayload = new Uint8Array(totalLen);
-            let off = 0;
-            for (const c of headerPartialBuffer) { effectivePayload.set(c, off); off += c.length; }
-            headerPartialBuffer = [];
-          }
-          //提取gRPC消息头部
-          if (effectivePayload.length < 5) {
-            // 头部字节不足 5，先缓存，等待后续帧补全
-            headerPartialBuffer.push(effectivePayload);
+      parser.onData = (payload) => {
+        if (exitFlag || isResponseComplete || payload.length === 0) return;
+        if (headerBytes < messageHeader.length) {
+          const count = Math.min(messageHeader.length - headerBytes, payload.length);
+          messageHeader.set(payload.subarray(0, count), headerBytes);
+          headerBytes += count;
+          if (headerBytes < messageHeader.length) return;
+          remaining = new DataView(messageHeader.buffer).getUint32(1, false);
+          if (maxResponseBytes !== undefined && remaining > maxResponseBytes) {
+            failRpc(new GrpcError(8, "gRPC response exceeds maxResponseBytes"));
             return;
           }
-          const lengthBytes = effectivePayload.slice(1, 5); // 消息长度的4字节
-          responseDataExpectedLength = new DataView(
-            lengthBytes.buffer,
-            lengthBytes.byteOffset
-          ).getUint32(0, false); // big-endian（getUint32 返回无符号整数，结果不会为负）
-          if (responseDataExpectedLength + 5 > effectivePayload.length) {
-            // 如果当前 payload 不足以包含完整的 gRPC 消息，缓存数据
-            const grpcData = effectivePayload.subarray(5);
-            responseBuffer.push(grpcData);
-            responseDataExpectedLength -= grpcData.length; // 更新期望长度
+          if (waitForTrailers && messageHeader[0] !== 0) {
+            failRpc(new GrpcError(12, "Unsupported gRPC compression"));
             return;
-          } else {
-            // payload 已包含完整的 gRPC 消息体，精确截取（避免尾部多余字节污染）
-            const msgLen = responseDataExpectedLength;
-            const grpcData = effectivePayload.slice(5, 5 + msgLen);
-            responseBuffer.push(grpcData);
-            responseData = grpcData;
-            isResponseComplete = true;
-            responseDataExpectedLength = -1;
-            notifyResponseComplete?.();
           }
-        } else if (responseDataExpectedLength > 0) {
-          //grpc消息头部已读取
-          responseDataExpectedLength -= payload.length;
-          if (responseDataExpectedLength <= 0) {
-            // 超收时截掉多余字节
-            const exactPayload = responseDataExpectedLength < 0
-              ? payload.slice(0, payload.length + responseDataExpectedLength)
-              : payload;
-            responseBuffer.push(exactPayload);
-            responseData = new Uint8Array(
-              responseBuffer.reduce((sum, chunk) => sum + chunk.length, 0)
-            );
-            let offset = 0;
-            for (const chunk of responseBuffer) {
-              responseData.set(chunk, offset);
-              offset += chunk.length;
-            }
-            responseDataExpectedLength = -1;
-            isResponseComplete = true;
-            notifyResponseComplete?.();
-          } else {
-            responseBuffer.push(payload); // 还不完整，继续累积
-          }
+          payload = payload.subarray(count);
         }
-        // END_STREAM 兜底：数据路径已处理大多数情况；此分支仅在边缘情况下触发
-        if (frameHeader && frameHeader.flags & 0x1 && !isResponseComplete) {
-          if (responseBuffer.length > 0) {
-            const totalLength = responseBuffer.reduce((sum, c) => sum + c.length, 0);
-            responseData = new Uint8Array(totalLength);
-            let offset = 0;
-            for (const chunk of responseBuffer) { responseData.set(chunk, offset); offset += chunk.length; }
-          } else {
-            responseData = new Uint8Array(0);
+        if (waitForTrailers && payload.length > remaining) {
+          failRpc(new GrpcError(2, "Multiple messages in unary response"));
+          return;
+        }
+        const chunk = payload.subarray(0, remaining);
+        remaining -= chunk.length;
+        if (remaining > 0) {
+          if (chunk.length) responseBuffer.push(chunk);
+          return;
+        }
+        if (responseBuffer.length === 0) {
+          responseData = chunk.slice();
+        } else {
+          responseData = new Uint8Array(new DataView(messageHeader.buffer).getUint32(1, false));
+          let offset = 0;
+          for (const part of responseBuffer) {
+            responseData.set(part, offset);
+            offset += part.length;
           }
+          responseData.set(chunk, offset);
+          responseBuffer.length = 0;
+        }
+        if (!waitForTrailers) {
           isResponseComplete = true;
           notifyResponseComplete?.();
         }
       };
       parser.onEnd = () => {
-        // 流结束时若响应未标记完成（空响应 / 纯 trailers），强制标记并唤醒等待者
-        if (!isResponseComplete) {
-          isResponseComplete = true;
-          notifyResponseComplete?.();
+        if (exitFlag || isResponseComplete) return;
+        if (waitForTrailers && (!statusOK || responseData === null)) {
+          failRpc(new GrpcError(2, "Missing gRPC status or complete response message"));
+          return;
         }
+        isResponseComplete = true;
+        notifyResponseComplete?.();
       };
       parser.onSettings = () => {
         //接收settings,反馈ack
@@ -1080,20 +1089,29 @@ export class Libp2pGrpcClient {
       };
       parser.onHeaders = (headers) => {
         const plainHeaders = hpack.decodeHeaderFields(headers);
-        if (plainHeaders.get("grpc-status") === "0") {
-          // 成功状态
-        } else if (plainHeaders.get("grpc-status") !== undefined) {
-          exitFlag = true;
-          errMsg = decodeGrpcMessage(plainHeaders.get("grpc-message") || "") || "gRPC call failed";
-          notifyResponseComplete?.(); // 唤醒等待中的 Promise
+        const status = plainHeaders.get("grpc-status");
+        if (status === undefined || exitFlag) return;
+        if (status === "0") {
+          if (waitForTrailers && responseData === null) {
+            failRpc(new GrpcError(2, "Missing complete gRPC response message"));
+            return;
+          }
+          statusOK = true;
+          return;
         }
+        const code = /^(?:[1-9]|1[0-6])$/.test(status) ? Number(status) : 2;
+        failRpc(new GrpcError(
+          code,
+          decodeGrpcMessage(plainHeaders.get("grpc-message") || "") || "gRPC call failed",
+          Object.fromEntries(plainHeaders),
+        ));
       };
       // 启动后台流处理，捕获任何异步错误
       parser.processStream(stream).catch((error: unknown) => {
         // 若响应已完整收到（isResponseComplete=true），后置的网络层错误属于正常的
         // 连接拆除过程（如服务端 RST、连接关闭），不影响已成功的调用结果，静默忽略。
         // 若响应尚未完成，才记录错误并唤醒等待者，触发超时/错误路径。
-        if (!isResponseComplete) {
+        if (!isResponseComplete && !exitFlag) {
           console.error('Error in processStream:', error);
           exitFlag = true;
           if (!errMsg) {
@@ -1116,7 +1134,9 @@ export class Libp2pGrpcClient {
         parser.waitForPeerSettings(1000).catch(() => {}),
         parser.waitForSettingsAck().catch(() => {}),
         new Promise<void>((res) => setTimeout(res, 300)),
+        ...(abortPromise ? [abortPromise] : []),
       ]);
+      if (signal?.aborted) throw getAbortError(signal);
       // 即使未等到，也继续；多数实现会随后发送
       // 创建头部帧
       const headerFrame = Http2Frame.createHeadersFrame(
@@ -1136,7 +1156,7 @@ export class Libp2pGrpcClient {
       const frameSendTimeout =
         timeout > 0 ? timeout : DEFAULT_SEND_WINDOW_TIMEOUT;
       for (const df of dataFrames) {
-        await this.sendFrameWithFlowControl(
+        const send = this.sendFrameWithFlowControl(
           parser,
           streamId,
           df,
@@ -1144,31 +1164,29 @@ export class Libp2pGrpcClient {
           signal,
           frameSendTimeout
         );
+        await waitWithSignal(send, signal);
       }
-      // 等待 responseData 不为空，或超时（事件驱动，不轮询）
-      const responseWait = new Promise<void>((resolve, reject) => {
-        if (isResponseComplete || exitFlag) { resolve(); return; }
-        const t = setTimeout(() => {
+      // 严格模式等到最终状态，普通模式收到完整消息即可返回。
+      if (!isResponseComplete && !exitFlag) {
+        let responseTimer: ReturnType<typeof setTimeout> | undefined;
+        const responseWait = new Promise<void>((resolve, reject) => {
+          notifyResponseComplete = resolve;
+          responseTimer = setTimeout(() => reject(new Error("gRPC response timeout")), timeout);
+        });
+        try {
+          await (abortPromise ? Promise.race([responseWait, abortPromise]) : responseWait);
+        } finally {
+          clearTimeout(responseTimer);
           notifyResponseComplete = null;
-          reject(new Error("gRPC response timeout"));
-        }, timeout);
-        notifyResponseComplete = () => {
-          clearTimeout(t);
-          notifyResponseComplete = null;
-          resolve();
-        };
-      });
-      if (abortPromise) {
-        await Promise.race([responseWait, abortPromise]);
-      } else {
-        await responseWait;
+        }
       }
+      if (rpcError) throw rpcError;
       try {
         await writer.flush(timeout);
       } catch { /* ignore flush errors */ }
       await writer.end();
     } catch (err) {
-      console.error("unaryCall error:", err);
+      if (!(err instanceof GrpcError) && !signal?.aborted) console.error("unaryCall error:", err);
       throw err;
     } finally {
       // 必须先 abort writer（立即强制停止 pushable + stream），再 close stream。
@@ -1189,6 +1207,7 @@ export class Libp2pGrpcClient {
       if (signal) signal.removeEventListener("abort", abortListener);
       abortReject = null;
     }
+    if (rpcError) throw rpcError;
     if (exitFlag) {
       throw new Error(errMsg);
     }
