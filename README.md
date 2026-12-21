@@ -199,6 +199,10 @@ await grpcClient.Call(
 -   `token`   (`string`): 目标 gRPC 服务端要求的认证信息,在http2头的authorization字段中提交,可以为空。
 -   `protocol` (`string`): 双方协定好的、用于 gRPC 通信的 libp2p 协议 ID。
 
+同一个 libp2p 节点实例访问相同地址时，不同客户端可以共享拨号和连接。不同节点实例即使使用相同的 Peer ID，也分别管理连接。
+
+拨号从开始起最多等待 5 秒。并发调用共享这次拨号的剩余时间。取消一个调用只会结束它自己的等待，最后一个等待者退出后才会中止拨号。超时或取消后，迟到的连接交给 libp2p 管理，不会加入本次拨号的连接池条目。
+
 ### `grpcClient.unaryCall(path, payload, timeout, signal?, options?)`
 
 用于发起一次性的请求-响应调用。可选 `AbortSignal` 支持取消拨号等待、流打开、握手、发送和响应等待；取消时释放流槽位和事件监听，不关闭其他请求复用的连接。
@@ -220,7 +224,7 @@ const bytes = await grpcClient.unaryCall(path, payload, 15000, signal, {
 
 -   返回: `Promise<Uint8Array>` - 服务端返回的 Protobuf 编码后的字节流。
 
-### `grpcClient.Call(path, payload, timeout, mode, onDataCallback,dataSourceCallback?,,onEndCallback?,onErrorCallback?,context?)`
+### `grpcClient.Call(path, payload, timeout, mode, onDataCallback, dataSourceCallback?, onEndCallback?, onErrorCallback?, context?, options?)`
 
 用于发起所有类型的流式调用。
 
@@ -236,5 +240,4 @@ const bytes = await grpcClient.unaryCall(path, payload, 15000, signal, {
 -   `onEndCallback?` (`() => void`): 流正常结束时的回调。
 -   `onErrorCallback?` (`(err: unknown) => void`): 发生错误时的回调。
 -   `context?` (` { signal?: AbortSignal }`): 中间取消。
-
-
+-   `options.freshConnection` 默认关闭。开启时绕过本库的连接池，向 libp2p 传入 `force: true`。libp2p 仍可能合并同时进行的拨号。调用结束只清理本次流，空闲连接由节点管理。

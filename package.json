@@ -45,9 +45,9 @@
   "scripts": {
     "lint": "eslint --ext .js,.jsx,.ts,.tsx src/",
     "build:w": "rollup -c -w",
-    "build": "rollup -c",
+    "build": "rollup -c --forceExit",
     "test:unary": "node --test tests/unary-cancellation.test.mjs",
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "npm run test:unary",
     "dev": "nodemon --watch ./ --ext ts,tsx,js,jsx,json --ignore 'src/**/*.test.ts' --exec 'npx yalc push'"
   },
   "author": "",

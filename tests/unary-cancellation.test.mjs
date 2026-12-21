@@ -16,14 +16,11 @@ const transpile = text => ts.transpileModule(text, {
 const code = transpile(source).replace(/import \{ (HTTP2Parser|StreamWriter|Http2Frame|HPACK) \} from [^;]+;/g,
   "const { $1 } = globalThis.__unaryTransport;");
 const deferred = () => {
-  let resolve;
-  const promise = new Promise(r => { resolve = r; });
-  return { promise, resolve };
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
 };
 const tick = () => new Promise(resolve => setImmediate(resolve));
-const flush = async (count = 4) => {
-  for (let i = 0; i < count; i++) await tick();
-};
 let harness;
 globalThis.__unaryTransport = {
   HPACK: class { decodeHeaderFields(headers) { return headers ?? new Map(); } },
@@ -79,14 +76,13 @@ function setup() {
   const h = {
     dials: 0, opens: 0, writes: 0, aborts: 0, closes: 0,
     dialSignals: [],
-    trackedConnections: [],
     held: deferred(), dialing: deferred(), opening: deferred(), handshake: deferred(), flow: deferred(), sent: deferred(),
   };
   h.stream = { abort() { h.aborts++; }, async close() { h.closes++; } };
   h.connection = {
     status: "open", addEventListener() {},
-    async close() { h.closes++; },
-    abort() { h.aborts++; },
+    async close() { h.closes++; this.status = "closed"; },
+    abort() { h.aborts++; this.status = "aborted"; },
     async newStream(_protocol, options) {
       h.opens++;
       h.opening.resolve();
@@ -94,7 +90,7 @@ function setup() {
       return h.holdOpen ? h.held.promise : h.stream;
     },
   };
-  h.node = { peerId: `test-${++nodeId}`, getConnections() { return h.trackedConnections; }, async dial(_addr, options) {
+  h.node = { peerId: `test-${++nodeId}`, async dial(_addr, options) {
     h.dials++; h.dialSignals.push(options?.signal); h.dialing.resolve();
     return h.holdDial ? h.held.promise : h.connection;
   } };
@@ -122,7 +118,7 @@ test("cancellation while dialing returns promptly and preserves the shared conne
   await assert.rejects(pending, /cancelled during dial/);
   h.held.resolve(h.connection);
   assert.equal(await other, h.connection);
-  await flush(20);
+  await tick();
   assert.equal(h.opens, 0);
   h.success = true;
   assert.deepEqual(await call(h), new Uint8Array([42]));
@@ -145,83 +141,220 @@ test("cancelling one shared dial waiter does not abort another waiter", async ()
   assert.equal(h.closes, 0);
 });
 
-test("last shared dial waiter aborts the dial and closes a late connection", async () => {
+test("clients on the same node share a dial across tokens and protocols", async () => {
   const h = setup(); h.holdDial = true;
-  const c = new AbortController();
-  const pending = h.client.acquireConnection(false, c.signal);
-  await h.dialing.promise;
-  c.abort(new Error("last waiter cancelled"));
-  await assert.rejects(pending, /last waiter cancelled/);
-  assert.equal(h.dialSignals[0].aborted, true);
-  h.held.resolve(h.connection);
-  await flush(20);
-  assert.equal(h.closes, 1);
-
-  // The aborted dial was removed from the pool, so the next request must dial again.
-  const next = await h.client.acquireConnection(false);
-  assert.equal(next, h.connection);
+  const sibling = new Libp2pGrpcClient(h.node, h.client.peerAddr, "other", "/other");
+  const a = new AbortController(), b = new AbortController();
+  const first = h.client.acquireConnection(false, a.signal);
+  const second = sibling.acquireConnection(false, b.signal);
+  a.abort(new Error("first"));
+  await assert.rejects(first, /first/);
+  assert.equal(h.dials, 1);
+  assert.equal(h.dialSignals[0].aborted, false);
+  b.abort(new Error("last"));
+  await assert.rejects(second, /last/);
+  assert.equal(h.dialSignals[0].reason, b.signal.reason);
+  h.holdDial = false;
+  assert.equal(await sibling.acquireConnection(false), h.connection);
+  h.held.reject(new Error("old transport error"));
+  await tick();
+  assert.equal(await h.client.acquireConnection(false), h.connection);
   assert.equal(h.dials, 2);
 });
 
-test("forceNew cancellation closes a connection returned after abort", async () => {
-  const h = setup(); h.holdDial = true;
-  const c = new AbortController();
-  const pending = h.client.acquireConnection(true, c.signal);
-  await h.dialing.promise;
-  c.abort(new Error("forceNew cancelled"));
-  await assert.rejects(pending, /forceNew cancelled/);
-  assert.equal(h.dialSignals[0].aborted, true);
+test("different addresses on the same node have independent dials and cached connections", async () => {
+  const h = setup();
+  const otherAddr = { toString: () => "/ip4/127.0.0.1/tcp/5678" };
+  const other = new Libp2pGrpcClient(h.node, otherAddr, "token");
+  const otherConnection = { ...h.connection };
+  h.node.dial = async addr => {
+    h.dials++;
+    return addr === otherAddr ? otherConnection : h.held.promise;
+  };
+  const first = h.client.acquireConnection(false);
+  const second = other.acquireConnection(false);
   h.held.resolve(h.connection);
-  await flush();
-  assert.equal(h.closes, 1);
+  assert.equal(await first, h.connection);
+  assert.equal(await second, otherConnection);
+  assert.equal(await h.client.acquireConnection(false), h.connection);
+  assert.equal(await other.acquireConnection(false), otherConnection);
+  assert.equal(h.dials, 2);
 });
 
-test("late dial results already tracked by libp2p are not closed", async () => {
+test("dial timeout and retry work without native AbortController", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const h = setup(); h.holdDial = true;
-  h.trackedConnections.push(h.connection);
-  const c = new AbortController();
-  const pending = h.client.acquireConnection(false, c.signal);
-  await h.dialing.promise;
-  c.abort(new Error("tracked late result cancelled"));
-  await assert.rejects(pending, /tracked late result cancelled/);
-  h.held.resolve(h.connection);
-  await flush();
-  assert.equal(h.closes, 0);
+  const native = globalThis.AbortController;
+  try {
+    globalThis.AbortController = undefined;
+    const pending = h.client.acquireConnection(false);
+    t.mock.timers.tick(5000);
+    await assert.rejects(pending, /Dial timed out/);
+    assert.equal(h.dialSignals[0].aborted, true);
+    h.holdDial = false;
+    assert.equal(await h.client.acquireConnection(false), h.connection);
+    h.held.resolve(h.connection);
+    await tick();
+    assert.equal(h.connection.status, "open");
+    assert.equal(h.dials, 2);
+  } finally {
+    globalThis.AbortController = native;
+  }
 });
 
-test("a replacement dial is isolated from a late result of the cancelled dial", async () => {
-  const firstDial = deferred();
-  const secondDial = deferred();
-  const firstConnection = {
-    status: "open", addEventListener() {}, abort() {},
-    async close() { this.closed = (this.closed ?? 0) + 1; },
-  };
-  const secondConnection = {
-    status: "open", addEventListener() {}, abort() {},
-    async close() { this.closed = (this.closed ?? 0) + 1; },
-  };
-  let dials = 0;
-  const node = {
-    peerId: `replacement-${++nodeId}`,
-    getConnections() { return []; },
-    dial() { return dials++ === 0 ? firstDial.promise : secondDial.promise; },
-  };
-  const client = new Libp2pGrpcClient(node, { toString: () => "/ip4/127.0.0.1/tcp/1234" }, "token");
-  const c = new AbortController();
-  const cancelled = client.acquireConnection(false, c.signal);
-  await flush();
-  c.abort(new Error("replace cancelled"));
-  await assert.rejects(cancelled, /replace cancelled/);
+for (const id of ["same-id", undefined]) {
+  test(`different nodes with peerId ${id} isolate pending and established connections`, async () => {
+    const a = setup(), b = setup();
+    a.node.peerId = b.node.peerId = id;
+    a.holdDial = true;
+    const first = a.client.acquireConnection(false);
+    const second = b.client.acquireConnection(false);
+    a.held.resolve(a.connection);
+    assert.equal(await first, a.connection);
+    assert.equal(await second, b.connection);
+    assert.equal(await a.client.acquireConnection(false), a.connection);
+    assert.equal(await b.client.acquireConnection(false), b.connection);
+    assert.equal(a.dials, 1);
+    assert.equal(b.dials, 1);
+  });
+}
 
-  const replacement = client.acquireConnection(false);
-  await flush();
-  assert.equal(dials, 2);
-  firstDial.resolve(firstConnection);
-  secondDial.resolve(secondConnection);
-  assert.equal(await replacement, secondConnection);
-  await flush();
-  assert.equal(firstConnection.closed, 1);
-  assert.equal(secondConnection.closed ?? 0, 0);
+for (const forceNew of [false, true]) {
+  test(`dial deadline rejects even when transport ignores abort (forceNew=${forceNew})`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = setup(); h.holdDial = true;
+    const c = new AbortController();
+    const pending = h.client.acquireConnection(forceNew, c.signal);
+    const waits = [assert.rejects(pending, /Dial timed out/)];
+    if (!forceNew) waits.push(assert.rejects(h.client.acquireConnection(false), /Dial timed out/));
+    t.mock.timers.tick(4999);
+    assert.equal(h.dialSignals[0].aborted, false);
+    t.mock.timers.tick(1);
+    assert.equal(h.dialSignals[0].aborted, true);
+    const completed = await Promise.race([Promise.all(waits).then(() => true), tick()]);
+    assert.equal(completed, true, "dial still pending");
+    assert.equal(getEventListeners(c.signal, "abort").length, 0);
+    h.holdDial = false;
+    assert.equal(await h.client.acquireConnection(false), h.connection);
+    h.held.resolve(h.connection);
+    await tick();
+    assert.equal(h.connection.status, "open");
+    assert.equal(await h.client.acquireConnection(false), h.connection);
+    assert.equal(h.dials, 2);
+  });
+
+  for (const [name, lookup] of [
+    ["absent", undefined], ["empty", () => []], ["throws", () => { throw Error("stopping"); }],
+    ["wrapped", () => [{ id: "A" }]], ["tracked", function () { return [this.current]; }],
+  ]) {
+    test(`late result cannot close a replacement connection (forceNew=${forceNew}, lookup=${name})`, async () => {
+      const h = setup(); h.holdDial = true;
+      h.connection.id = "A";
+      h.node.current = h.connection;
+      h.node.getConnections = lookup;
+      const c = new AbortController();
+      const pending = h.client.acquireConnection(forceNew, c.signal);
+      c.abort(new Error("cancelled dial"));
+      await assert.rejects(pending, /cancelled dial/);
+      assert.equal(h.dialSignals[0].aborted, true);
+      h.holdDial = false;
+      assert.equal(await h.client.acquireConnection(false), h.connection);
+      h.held.resolve(h.connection);
+      await tick();
+      assert.equal(h.connection.status, "open");
+      assert.equal(await h.client.acquireConnection(false), h.connection);
+      assert.equal(h.dials, 2);
+      assert.equal(h.closes + h.aborts, 0);
+      assert.equal(getEventListeners(c.signal, "abort").length, 0);
+    });
+  }
+}
+
+test("a stale dial cannot replace a different pooled connection", async () => {
+  const h = setup(); h.holdDial = true;
+  const c = new AbortController();
+  const cancelled = h.client.acquireConnection(false, c.signal);
+  c.abort();
+  await assert.rejects(cancelled, /abort/i);
+  h.holdDial = false;
+  const replacement = h.client.acquireConnection(false);
+  h.held.resolve({ ...h.connection });
+  assert.equal(await replacement, h.connection);
+  await tick();
+  assert.equal(await h.client.acquireConnection(false), h.connection);
+  assert.equal(h.dials, 2);
+  assert.equal(h.closes + h.aborts, 0);
+});
+
+test("synchronous dial errors release the forceNew cancellation listener", async () => {
+  const h = setup();
+  const c = new AbortController();
+  h.node.dial = () => { throw Error("dial failed"); };
+  await assert.rejects(h.client.acquireConnection(true, c.signal), /dial failed/);
+  assert.equal(getEventListeners(c.signal, "abort").length, 0);
+});
+
+test("freshConnection cancellation leaves an existing pooled connection intact", async () => {
+  const h = setup();
+  const pooled = await h.client.acquireConnection(false);
+  const c = new AbortController();
+  const started = deferred();
+  const errors = [];
+  let hangUps = 0;
+  h.node.hangUp = async () => { hangUps++; };
+  h.node.getConnections = () => [pooled];
+  h.node.dial = (_, options) => {
+    started.resolve(options);
+    return h.held.promise;
+  };
+  const pending = h.client.Call("/test/Events", new Uint8Array(), 1000, "server-streaming",
+    assert.fail, undefined, assert.fail, error => errors.push(error), { signal: c.signal },
+    { freshConnection: true });
+  const options = await started.promise;
+  c.abort();
+  await pending;
+  h.held.resolve(pooled);
+  await tick();
+  assert.equal(options.force, true);
+  assert.equal(options.signal.aborted, true);
+  assert.equal(errors.length, 1);
+  assert.equal(hangUps, 0);
+  assert.equal(h.opens + h.closes + h.aborts, 0);
+  assert.equal(await h.client.acquireConnection(false), pooled);
+  assert.equal(getEventListeners(c.signal, "abort").length, 0);
+});
+
+test("unary and streaming callers share the deadline and never open a late stream", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = setup(); h.holdDial = true;
+  const errors = [];
+  const unary = assert.rejects(call(h, undefined, 30000), /Dial timed out/);
+  const streaming = h.client.Call("/test/Events", new Uint8Array(), 30000, "server-streaming",
+    assert.fail, undefined, assert.fail, error => errors.push(error));
+  assert.equal(h.dials, 1);
+  t.mock.timers.tick(5000);
+  await Promise.all([unary, streaming]);
+  h.held.resolve(h.connection);
+  await tick();
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /Dial timed out/);
+  assert.equal(h.opens + h.writes + h.closes + h.aborts, 0);
+});
+
+test("old close events do not evict a replacement and successful dials clear timers", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = setup();
+  let onClose;
+  h.connection.addEventListener = (type, callback) => { if (type === "close") onClose = callback; };
+  const old = await h.client.acquireConnection(false);
+  old.status = "closed";
+  h.connection = { ...old, status: "open", addEventListener() {} };
+  assert.equal(await h.client.acquireConnection(false), h.connection);
+  onClose();
+  t.mock.timers.tick(6000);
+  assert.equal(await h.client.acquireConnection(false), h.connection);
+  assert.equal(h.dials, 2);
+  assert.ok(h.dialSignals.every(signal => !signal.aborted));
 });
 
 test("cancelled stream-slot waiters release their listener without consuming a slot", async () => {

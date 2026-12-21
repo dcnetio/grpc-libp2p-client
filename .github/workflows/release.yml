@@ -8,7 +8,8 @@ on:
 
 concurrency:
   group: publish-${{ github.ref }}
-  cancel-in-progress: true
+  # 后续不改版本的推送不会触发发布，不能让它中断正在发布的版本。
+  cancel-in-progress: false
 
 jobs:
   publish:
@@ -34,27 +35,34 @@ jobs:
       
       - name: Check version bump
         id: check
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
-          set -e
-          PREV_VERSION=""
-          if git rev-parse --verify HEAD^ >/dev/null 2>&1; then
-            PREV_VERSION=$(git show HEAD^:package.json | node -pe "JSON.parse(require('fs').readFileSync(0,'utf8')).version")
+          set -euo pipefail
+          # 合并及多提交推送应与推送前的 main 比较，HEAD^ 可能已经含有新版本。
+          if [[ -z "$BEFORE_SHA" || "$BEFORE_SHA" =~ ^0+$ ]]; then
+            echo "No previous main revision, skipping automatic publication."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          PREV_VERSION=$(git show "${BEFORE_SHA}:package.json" | node -pe "JSON.parse(require('fs').readFileSync(0,'utf8')).version")
           CUR_VERSION=$(node -pe "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")
           echo "Previous version: $PREV_VERSION"
           echo "Current version: $CUR_VERSION"
           if [ "$PREV_VERSION" != "$CUR_VERSION" ]; then
-            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "changed=true" >> "$GITHUB_OUTPUT"
           else
-            echo "changed=false" >> $GITHUB_OUTPUT
+            echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
-          echo "version=$CUR_VERSION" >> $GITHUB_OUTPUT
+          echo "version=$CUR_VERSION" >> "$GITHUB_OUTPUT"
       
       - name: Install deps and build
         if: steps.check.outputs.changed == 'true'
         run: |
           npm ci
-          npm run build --if-present
+          npm test
+          npm run build
+          node verify-esm.mjs
       
       - name: Publish to npm
         if: steps.check.outputs.changed == 'true'

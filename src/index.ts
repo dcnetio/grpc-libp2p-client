@@ -153,32 +153,6 @@ async function safeCloseConnection(connection: Connection): Promise<void> {
 }
 
 /**
- * `node.dial()` can return a connection that another part of libp2p created
- * while this request was waiting. Such a connection belongs to the node and
- * must not be closed just because this request was cancelled. Connections
- * absent from the node's connection manager are the late results this client
- * owns and can safely release.
- */
-function isConnectionTrackedByNode(node: Libp2p, connection: Connection): boolean {
-  const getConnections = (node as unknown as {
-    getConnections?: () => Connection[];
-  }).getConnections;
-  if (typeof getConnections !== "function") return false;
-  try {
-    return getConnections.call(node).some(candidate => candidate === connection);
-  } catch {
-    // A non-standard libp2p implementation may throw while it is shutting down.
-    // Treat the connection as owned by this dial so the late result is released.
-    return false;
-  }
-}
-
-function closeLateDialResult(node: Libp2p, connection: Connection): void {
-  if (isConnectionTrackedByNode(node, connection)) return;
-  void safeCloseConnection(connection);
-}
-
-/**
  * 解码 gRPC `grpc-message` trailer。
  * 按 gRPC 协议规范，该字段使用百分号编码（percent-encoding）承载 UTF-8 字节，
  * 非 ASCII 字符（如中文错误信息）会以 %XX 形式出现。直接透传会导致上层拿到
@@ -341,7 +315,44 @@ interface PoolEntry {
   controller: AbortController;
   waiters: number;
 }
-const sharedConnectionPool = new Map<string, PoolEntry>();
+// 不同节点实例即使使用同一份密钥，连接管理器也相互独立。
+const connectionPools = new WeakMap<Libp2p, Map<string, PoolEntry>>();
+
+function poolFor(node: Libp2p): Map<string, PoolEntry> {
+  let pool = connectionPools.get(node);
+  if (!pool) {
+    pool = new Map();
+    connectionPools.set(node, pool);
+  }
+  return pool;
+}
+
+// 拨号有自己的截止时间。即使 transport 不响应 abort，也要及时结束等待。
+// libp2p 会合并拨号，迟到的 Connection 可能已经交给其他调用，不能据此 close。
+async function dialWithTimeout(
+  node: Libp2p,
+  address: Multiaddr,
+  controller: AbortController,
+  forceNew: boolean,
+  signal?: AbortSignal,
+): Promise<Connection> {
+  const abortDial = () => controller.abort(getAbortError(signal));
+  const timer = setTimeout(
+    () => controller.abort(new Error("Dial timed out")),
+    dialTimeout,
+  );
+  try {
+    signal?.addEventListener("abort", abortDial, { once: true });
+    const pending = node.dial(address, {
+      signal: controller.signal,
+      ...(forceNew && { force: true }),
+    });
+    return await waitWithSignal(pending, controller.signal);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abortDial);
+  }
+}
 
 // 只有最后一个等待者取消才中止拨号。已经建立的连接仍可供其他请求复用。
 async function waitForDial(entry: PoolEntry, signal?: AbortSignal): Promise<Connection> {
@@ -380,8 +391,7 @@ export class Libp2pGrpcClient {
 
   /** 连接池键：同一个本地节点 + 同一个目标地址才算同一条连接 */
   private get poolKey(): string {
-    const localId = (this.node as { peerId?: { toString(): string } }).peerId;
-    return `${localId ? localId.toString() : "node"}|${this.peerAddr.toString()}`;
+    return this.peerAddr.toString();
   }
 
   private getStreamManagerFor(connection: object): StreamManager {
@@ -458,10 +468,10 @@ export class Libp2pGrpcClient {
    * 那多半就是要替换它的新连接，按 key 无脑删会让并发调用各拨各的。
    */
   private dropPooledConnection(connection: Connection) {
+    const pool = poolFor(this.node);
     const key = this.poolKey;
-    const pooled = sharedConnectionPool.get(key);
-    if (pooled && pooled.connection === connection) {
-      sharedConnectionPool.delete(key);
+    if (pool.get(key)?.connection === connection) {
+      pool.delete(key);
     }
   }
 
@@ -831,98 +841,57 @@ export class Libp2pGrpcClient {
     if (signal?.aborted) {
       throw getAbortError(signal);
     }
+    if (forceNew) {
+      return dialWithTimeout(this.node, this.peerAddr, createAbortController(), true, signal);
+    }
+
+    const pool = poolFor(this.node);
     const key = this.poolKey;
-    if (!forceNew) {
-      const pooled = sharedConnectionPool.get(key);
-      if (pooled) {
-        const conn = pooled.connection;
-        if (conn) {
-          if (isConnectionReusable(conn)) {
-            return conn;
-          }
-          // 被 abort 的连接不派发 close 事件，靠监听剔除不掉。
-          // 复用它会让后续每次调用都超时，表现为"断线后再也连不上"。
-          console.warn(
-            `[grpc] dropping unusable pooled connection (status=${
-              conn.status ?? "unknown"
-            })`
-          );
-          sharedConnectionPool.delete(key);
-          void safeCloseConnection(conn);
-        } else if (!pooled.controller.signal.aborted) {
-          return waitForDial(pooled, signal);
-        } else {
-          // 取消后底层 dial 可能还未 reject，新请求不能继承这次失败。
-          sharedConnectionPool.delete(key);
-        }
+    const pooled = pool.get(key);
+    if (pooled) {
+      const conn = pooled.connection;
+      if (conn) {
+        if (isConnectionReusable(conn)) return conn;
+        // abort 掉的连接可能不派发 close 事件，取用时仍需主动剔除。
+        console.warn(
+          `[grpc] dropping unusable pooled connection (status=${
+            conn.status ?? "unknown"
+          })`
+        );
+        pool.delete(key);
+        void safeCloseConnection(conn);
+      } else if (!pooled.controller.signal.aborted) {
+        return waitForDial(pooled, signal);
       }
     }
 
-    const dialController = createAbortController();
-    const dialTimer = setTimeout(
-      () => dialController.abort(new Error("Dial timed out")),
-      dialTimeout,
-    );
-    // 非共享拨号只属于当前请求。
-    const abortDial = () => dialController.abort(getAbortError(signal));
-    if (forceNew) signal?.addEventListener("abort", abortDial, { once: true });
-
-    const dialPromise = this.node
-      .dial(this.peerAddr, { signal: dialController.signal })
-      .then(async (conn) => {
-        if (!forceNew) {
-          const poolEntry = sharedConnectionPool.get(key);
-          if (
-            poolEntry &&
-            poolEntry.promise === dialPromise &&
-            !poolEntry.controller.signal.aborted
-          ) {
-            poolEntry.connection = conn;
-            const removeFromPool = () => {
-              const current = sharedConnectionPool.get(key);
-              if (current && current.promise === dialPromise) {
-                sharedConnectionPool.delete(key);
-              }
-            };
+    // 共享拨号不绑定首个调用方的 signal，最后一个等待者退出时由 waitForDial 中止。
+    const controller = createAbortController();
+    const removeFromPool = () => {
+      // 旧拨号的失败或旧连接的 close 不能删掉重试创建的新条目。
+      if (pool.get(key) === entry) pool.delete(key);
+    };
+    const entry: PoolEntry = {
+      controller,
+      waiters: 0,
+      promise: dialWithTimeout(this.node, this.peerAddr, controller, false)
+        .then(conn => {
+          if (controller.signal.aborted) throw getAbortError(controller.signal);
+          if (pool.get(key) === entry) {
+            entry.connection = conn;
             try {
-              // 注意：Connection.abort() 只向下传递给 muxer/maConn，不派发任何
-              // 事件，所以 abort 掉的连接无法靠监听剔除，只能在取用时用
-              // isConnectionReusable 主动判定。
               conn.addEventListener("close", removeFromPool, { once: true });
-            } catch { /* ignore event listener registration errors */ }
-          } else {
-            // 浏览器或底层 transport 可能在 AbortSignal 之后才返回连接。
-            // 取消的拨号不能进入共享池，也不能留下孤儿连接占用 muxer 资源。
-            closeLateDialResult(this.node, conn);
+            } catch { /* 取用时还会检查连接状态 */ }
           }
-        }
-        return conn;
-      })
-      .catch((err) => {
-        if (!forceNew) {
-          const pooled = sharedConnectionPool.get(key);
-          if (pooled && pooled.promise === dialPromise) {
-            sharedConnectionPool.delete(key);
-          }
-        }
-        throw err;
-      })
-      .finally(() => {
-        clearTimeout(dialTimer);
-        if (forceNew) signal?.removeEventListener("abort", abortDial);
-      });
-
-    if (!forceNew) {
-      const entry = { promise: dialPromise, controller: dialController, waiters: 0 };
-      sharedConnectionPool.set(key, entry);
-      return waitForDial(entry, signal);
-    }
-
-    return waitWithSignal(dialPromise, signal, lateConnection => {
-      // forceNew 不进入共享池。调用方取消后，未被节点连接管理器接管的迟到连接
-      // 没有其他请求可以接管，因此必须主动释放，避免浏览器重试时累积资源。
-      closeLateDialResult(this.node, lateConnection);
-    });
+          return conn;
+        })
+        .catch(err => {
+          removeFromPool();
+          throw err;
+        }),
+    };
+    pool.set(key, entry);
+    return waitForDial(entry, signal);
   }
 
   private getDefaultTransportProfile(mode: CallMode): TransportProfile {
@@ -1399,22 +1368,7 @@ export class Libp2pGrpcClient {
           throw new Error("Operation aborted");
         }
 
-        // 如开启 freshConnection，则在拨号前尝试断开现有连接，确保本次使用全新连接（注意：会影响与该节点的其他并发）
-        if (options?.freshConnection) {
-          try {
-            sharedConnectionPool.delete(this.poolKey);
-            await this.node.hangUp(this.peerAddr);
-            console.warn(
-              "[Call] hangUp existing connection before dialing due to freshConnection=true"
-            );
-          } catch (err) {
-            console.warn(
-              "[Call] hangUp failed or not supported, proceeding to dial",
-              err
-            );
-          }
-        }
-
+        // freshConnection 使用 libp2p 的 force 选项，不对整个 peer 执行 hangUp。
         const opened = await this.openCallStream(
           "Call",
           timeout,
@@ -1904,19 +1858,7 @@ export class Libp2pGrpcClient {
           // close() 超时会强制 abort，避免半开流长期占用 maxOutboundStreams 名额。
           await closeStreamWithTimeout(stream);
         }
-        // 如果本次强制使用了新连接，结束时尽量关闭它，避免连接泄漏
-        if (options?.freshConnection) {
-          try {
-            // 通过 libp2p 连接管理器关闭到该 peer 的连接
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const conns = (this.node as any).getConnections?.(this.peerAddr as any) || [];
-            for (const c of conns) {
-              try {
-                await c.close?.();
-              } catch { /* ignore close errors */ }
-            }
-          } catch { /* ignore connection cleanup errors */ }
-        }
+        // 只清理自己的流。即使强制拨号，libp2p 也可能合并并发请求。
         if (streamSlotAcquired && state) {
           state.activeStreams = Math.max(0, state.activeStreams - 1);
           this.notifyStreamSlotAvailable(state);
