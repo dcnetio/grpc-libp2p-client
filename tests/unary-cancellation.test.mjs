@@ -21,6 +21,9 @@ const deferred = () => {
   return { promise, resolve };
 };
 const tick = () => new Promise(resolve => setImmediate(resolve));
+const flush = async (count = 4) => {
+  for (let i = 0; i < count; i++) await tick();
+};
 let harness;
 globalThis.__unaryTransport = {
   HPACK: class { decodeHeaderFields(headers) { return headers ?? new Map(); } },
@@ -75,11 +78,15 @@ let nodeId = 0;
 function setup() {
   const h = {
     dials: 0, opens: 0, writes: 0, aborts: 0, closes: 0,
+    dialSignals: [],
+    trackedConnections: [],
     held: deferred(), dialing: deferred(), opening: deferred(), handshake: deferred(), flow: deferred(), sent: deferred(),
   };
   h.stream = { abort() { h.aborts++; }, async close() { h.closes++; } };
   h.connection = {
     status: "open", addEventListener() {},
+    async close() { h.closes++; },
+    abort() { h.aborts++; },
     async newStream(_protocol, options) {
       h.opens++;
       h.opening.resolve();
@@ -87,10 +94,11 @@ function setup() {
       return h.holdOpen ? h.held.promise : h.stream;
     },
   };
-  h.client = new Libp2pGrpcClient({ peerId: `test-${++nodeId}`, async dial() {
-    h.dials++; h.dialing.resolve();
+  h.node = { peerId: `test-${++nodeId}`, getConnections() { return h.trackedConnections; }, async dial(_addr, options) {
+    h.dials++; h.dialSignals.push(options?.signal); h.dialing.resolve();
     return h.holdDial ? h.held.promise : h.connection;
-  } }, { toString: () => "/ip4/127.0.0.1/tcp/1234" }, "token");
+  } };
+  h.client = new Libp2pGrpcClient(h.node, { toString: () => "/ip4/127.0.0.1/tcp/1234" }, "token");
   harness = h;
   return h;
 }
@@ -104,19 +112,116 @@ test("pre-cancelled calls never dial", async () => {
   assert.equal(getEventListeners(c.signal, "abort").length, 0);
 });
 
-test("cancellation while dialing returns promptly and preserves the shared connection", async () => {
+test("cancellation while dialing returns promptly and preserves the shared connection for another waiter", async () => {
   const h = setup(); h.holdDial = true;
   const c = new AbortController();
   const pending = call(h, c.signal);
   await h.dialing.promise;
+  const other = h.client.acquireConnection(false);
   c.abort(new Error("cancelled during dial"));
   await assert.rejects(pending, /cancelled during dial/);
   h.held.resolve(h.connection);
-  await tick();
+  assert.equal(await other, h.connection);
+  await flush(20);
   assert.equal(h.opens, 0);
   h.success = true;
   assert.deepEqual(await call(h), new Uint8Array([42]));
   assert.equal(h.dials, 1);
+});
+
+test("cancelling one shared dial waiter does not abort another waiter", async () => {
+  const h = setup(); h.holdDial = true;
+  const first = new AbortController();
+  const second = new AbortController();
+  const firstPending = h.client.acquireConnection(false, first.signal);
+  const secondPending = h.client.acquireConnection(false, second.signal);
+  await h.dialing.promise;
+  first.abort(new Error("first waiter cancelled"));
+  await assert.rejects(firstPending, /first waiter cancelled/);
+  assert.equal(h.dialSignals[0].aborted, false);
+  h.held.resolve(h.connection);
+  assert.equal(await secondPending, h.connection);
+  assert.equal(h.dials, 1);
+  assert.equal(h.closes, 0);
+});
+
+test("last shared dial waiter aborts the dial and closes a late connection", async () => {
+  const h = setup(); h.holdDial = true;
+  const c = new AbortController();
+  const pending = h.client.acquireConnection(false, c.signal);
+  await h.dialing.promise;
+  c.abort(new Error("last waiter cancelled"));
+  await assert.rejects(pending, /last waiter cancelled/);
+  assert.equal(h.dialSignals[0].aborted, true);
+  h.held.resolve(h.connection);
+  await flush(20);
+  assert.equal(h.closes, 1);
+
+  // The aborted dial was removed from the pool, so the next request must dial again.
+  const next = await h.client.acquireConnection(false);
+  assert.equal(next, h.connection);
+  assert.equal(h.dials, 2);
+});
+
+test("forceNew cancellation closes a connection returned after abort", async () => {
+  const h = setup(); h.holdDial = true;
+  const c = new AbortController();
+  const pending = h.client.acquireConnection(true, c.signal);
+  await h.dialing.promise;
+  c.abort(new Error("forceNew cancelled"));
+  await assert.rejects(pending, /forceNew cancelled/);
+  assert.equal(h.dialSignals[0].aborted, true);
+  h.held.resolve(h.connection);
+  await flush();
+  assert.equal(h.closes, 1);
+});
+
+test("late dial results already tracked by libp2p are not closed", async () => {
+  const h = setup(); h.holdDial = true;
+  h.trackedConnections.push(h.connection);
+  const c = new AbortController();
+  const pending = h.client.acquireConnection(false, c.signal);
+  await h.dialing.promise;
+  c.abort(new Error("tracked late result cancelled"));
+  await assert.rejects(pending, /tracked late result cancelled/);
+  h.held.resolve(h.connection);
+  await flush();
+  assert.equal(h.closes, 0);
+});
+
+test("a replacement dial is isolated from a late result of the cancelled dial", async () => {
+  const firstDial = deferred();
+  const secondDial = deferred();
+  const firstConnection = {
+    status: "open", addEventListener() {}, abort() {},
+    async close() { this.closed = (this.closed ?? 0) + 1; },
+  };
+  const secondConnection = {
+    status: "open", addEventListener() {}, abort() {},
+    async close() { this.closed = (this.closed ?? 0) + 1; },
+  };
+  let dials = 0;
+  const node = {
+    peerId: `replacement-${++nodeId}`,
+    getConnections() { return []; },
+    dial() { return dials++ === 0 ? firstDial.promise : secondDial.promise; },
+  };
+  const client = new Libp2pGrpcClient(node, { toString: () => "/ip4/127.0.0.1/tcp/1234" }, "token");
+  const c = new AbortController();
+  const cancelled = client.acquireConnection(false, c.signal);
+  await flush();
+  c.abort(new Error("replace cancelled"));
+  await assert.rejects(cancelled, /replace cancelled/);
+
+  const replacement = client.acquireConnection(false);
+  await flush();
+  assert.equal(dials, 2);
+  firstDial.resolve(firstConnection);
+  secondDial.resolve(secondConnection);
+  assert.equal(await replacement, secondConnection);
+  await flush();
+  assert.equal(firstConnection.closed, 1);
+  assert.equal(secondConnection.closed ?? 0, 0);
 });
 
 test("cancelled stream-slot waiters release their listener without consuming a slot", async () => {

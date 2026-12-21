@@ -153,6 +153,32 @@ async function safeCloseConnection(connection: Connection): Promise<void> {
 }
 
 /**
+ * `node.dial()` can return a connection that another part of libp2p created
+ * while this request was waiting. Such a connection belongs to the node and
+ * must not be closed just because this request was cancelled. Connections
+ * absent from the node's connection manager are the late results this client
+ * owns and can safely release.
+ */
+function isConnectionTrackedByNode(node: Libp2p, connection: Connection): boolean {
+  const getConnections = (node as unknown as {
+    getConnections?: () => Connection[];
+  }).getConnections;
+  if (typeof getConnections !== "function") return false;
+  try {
+    return getConnections.call(node).some(candidate => candidate === connection);
+  } catch {
+    // A non-standard libp2p implementation may throw while it is shutting down.
+    // Treat the connection as owned by this dial so the late result is released.
+    return false;
+  }
+}
+
+function closeLateDialResult(node: Libp2p, connection: Connection): void {
+  if (isConnectionTrackedByNode(node, connection)) return;
+  void safeCloseConnection(connection);
+}
+
+/**
  * 解码 gRPC `grpc-message` trailer。
  * 按 gRPC 协议规范，该字段使用百分号编码（percent-encoding）承载 UTF-8 字节，
  * 非 ASCII 字符（如中文错误信息）会以 %XX 形式出现。直接透传会导致上层拿到
@@ -309,10 +335,26 @@ class StreamManager {
 const sharedConnectionStreamManagers: WeakMap<object, StreamManager> =
   new WeakMap();
 const sharedConnectionStates: WeakMap<object, ConnectionState> = new WeakMap();
-const sharedConnectionPool: Map<
-  string,
-  { promise: Promise<Connection>; connection?: Connection }
-> = new Map();
+interface PoolEntry {
+  promise: Promise<Connection>;
+  connection?: Connection;
+  controller: AbortController;
+  waiters: number;
+}
+const sharedConnectionPool = new Map<string, PoolEntry>();
+
+// 只有最后一个等待者取消才中止拨号。已经建立的连接仍可供其他请求复用。
+async function waitForDial(entry: PoolEntry, signal?: AbortSignal): Promise<Connection> {
+  entry.waiters++;
+  try {
+    return await waitWithSignal(entry.promise, signal);
+  } finally {
+    entry.waiters--;
+    if (!entry.waiters && !entry.connection && signal?.aborted) {
+      entry.controller.abort(getAbortError(signal));
+    }
+  }
+}
 
 export class Libp2pGrpcClient {
   node: Libp2p;
@@ -807,8 +849,11 @@ export class Libp2pGrpcClient {
           );
           sharedConnectionPool.delete(key);
           void safeCloseConnection(conn);
+        } else if (!pooled.controller.signal.aborted) {
+          return waitForDial(pooled, signal);
         } else {
-          return waitWithSignal(pooled.promise, signal);
+          // 取消后底层 dial 可能还未 reject，新请求不能继承这次失败。
+          sharedConnectionPool.delete(key);
         }
       }
     }
@@ -818,7 +863,7 @@ export class Libp2pGrpcClient {
       () => dialController.abort(new Error("Dial timed out")),
       dialTimeout,
     );
-    // 共享拨号由连接池的超时控制，首个请求取消不能中断其他等待者。
+    // 非共享拨号只属于当前请求。
     const abortDial = () => dialController.abort(getAbortError(signal));
     if (forceNew) signal?.addEventListener("abort", abortDial, { once: true });
 
@@ -827,7 +872,11 @@ export class Libp2pGrpcClient {
       .then(async (conn) => {
         if (!forceNew) {
           const poolEntry = sharedConnectionPool.get(key);
-          if (poolEntry && poolEntry.promise === dialPromise) {
+          if (
+            poolEntry &&
+            poolEntry.promise === dialPromise &&
+            !poolEntry.controller.signal.aborted
+          ) {
             poolEntry.connection = conn;
             const removeFromPool = () => {
               const current = sharedConnectionPool.get(key);
@@ -841,6 +890,10 @@ export class Libp2pGrpcClient {
               // isConnectionReusable 主动判定。
               conn.addEventListener("close", removeFromPool, { once: true });
             } catch { /* ignore event listener registration errors */ }
+          } else {
+            // 浏览器或底层 transport 可能在 AbortSignal 之后才返回连接。
+            // 取消的拨号不能进入共享池，也不能留下孤儿连接占用 muxer 资源。
+            closeLateDialResult(this.node, conn);
           }
         }
         return conn;
@@ -860,10 +913,16 @@ export class Libp2pGrpcClient {
       });
 
     if (!forceNew) {
-      sharedConnectionPool.set(key, { promise: dialPromise });
+      const entry = { promise: dialPromise, controller: dialController, waiters: 0 };
+      sharedConnectionPool.set(key, entry);
+      return waitForDial(entry, signal);
     }
 
-    return waitWithSignal(dialPromise, signal);
+    return waitWithSignal(dialPromise, signal, lateConnection => {
+      // forceNew 不进入共享池。调用方取消后，未被节点连接管理器接管的迟到连接
+      // 没有其他请求可以接管，因此必须主动释放，避免浏览器重试时累积资源。
+      closeLateDialResult(this.node, lateConnection);
+    });
   }
 
   private getDefaultTransportProfile(mode: CallMode): TransportProfile {
