@@ -23,6 +23,13 @@ const tsconfig = {
   declarationMap: false
 };
 
+const umdTsconfig = {
+  ...tsconfig,
+  target: 'es5',
+  lib: ['es2020', 'dom', 'dom.iterable'],
+  downlevelIteration: true
+};
+
 // 外部依赖（这些将不会被打包进最终文件）
 const external = [
   ...Object.keys(pkg.dependencies || {}),
@@ -151,10 +158,7 @@ const umdConfigs = [
         transformMixedEsModules: true
       }),
       json(),
-      typescript({
-        ...tsconfig,
-        target: 'es5'
-      })
+      typescript(umdTsconfig)
     ]
   },
   
@@ -180,10 +184,7 @@ const umdConfigs = [
         transformMixedEsModules: true
       }),
       json(),
-      typescript({
-        ...tsconfig,
-        target: 'es5'
-      }),
+      typescript(umdTsconfig),
       terser(),
       visualizer({
         filename: 'dist/stats.html',

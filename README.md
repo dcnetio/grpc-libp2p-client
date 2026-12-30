@@ -34,22 +34,27 @@ yarn add grpc-libp2p-client
 
 ## 快速上手
 
-下面是一个快速设置并初始化客户端的示例。
+以下浏览器示例使用 WebSocket 连接节点。请在应用中安装示例直接导入的模块。
+
+```bash
+npm install libp2p@3.6.2 @libp2p/websockets@10.1.31 @libp2p/noise@17.0.16 @libp2p/yamux@8.0.16 @multiformats/multiaddr@13.0.3
+```
 
 ```javascript
 import { createLibp2p } from 'libp2p';
-import { webRTC } from '@libp2p/webrtc';
-import { noise } from '@chainsafe/libp2p-noise';
-import { yamux } from '@chainsafe/libp2p-yamux';
+import { webSockets } from '@libp2p/websockets';
+import { multiaddr } from '@multiformats/multiaddr';
+import { noise } from '@libp2p/noise';
+import { yamux } from '@libp2p/yamux';
 import { Libp2pGrpcClient } from 'grpc-libp2p-client';
 
 // 1. 创建并启动一个 libp2p 节点
 // 这是客户端运行的基础，负责网络连接和数据传输
 const node = await createLibp2p({
   transports: [
-    webRTC()
+    webSockets()
   ],
-  connectionEncryption: [
+  connectionEncrypters: [
     noise()
   ],
   streamMuxers: [
@@ -61,12 +66,12 @@ console.log('Libp2p node started with Peer ID:', node.peerId.toString());
 
 
 // 2. 定义服务端信息
-const serverPeerAddr = '/ip4/x.x.x.x/tcp/4006/p2p/12D3KooW...'; // 替换为你的 gRPC 服务端的 PeerAddr
+const serverPeerAddr = multiaddr('/dns4/example.org/tcp/443/tls/ws'); // 替换为服务端的完整 WebSocket 多地址
 const serverProtocol = '/my-grpc-service/1.0.0'; // 替换为服务端使用的协议ID
 
 // 3. 实例化 gRPC 客户端
 // 将 libp2p 节点实例和服务端信息传入
-const grpcClient = new Libp2pGrpcClient(node, serverPeerAddr, "",serverProtocol);
+const grpcClient = new Libp2pGrpcClient(node, serverPeerAddr, "", serverProtocol);
 
 console.log('gRPC client is ready to make calls.');
 ```
@@ -192,10 +197,10 @@ await grpcClient.Call(
 
 ## API 参考
 
-### `new Libp2pGrpcClient(node, serverPeerAddr,token, protocol)`
+### `new Libp2pGrpcClient(node, serverPeerAddr, token, protocol)`
 
 -   `node` (`Libp2p`): 一个已创建并启动的 libp2p 节点实例。
--   `serverPeerAddr` (`string`): 目标 gRPC 服务端的p2p地址字符串。
+-   `serverPeerAddr` (`Multiaddr`) 为目标 gRPC 服务端的 libp2p 地址，使用 `multiaddr(address)` 从字符串创建。
 -   `token`   (`string`): 目标 gRPC 服务端要求的认证信息,在http2头的authorization字段中提交,可以为空。
 -   `protocol` (`string`): 双方协定好的、用于 gRPC 通信的 libp2p 协议 ID。
 
