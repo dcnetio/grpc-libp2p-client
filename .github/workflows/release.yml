@@ -4,80 +4,101 @@ on:
   push:
     branches:
       - main
-  # 移除 paths 限制，让工作流总是运行，由脚本检查版本变化
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '确认要发布的 package.json 版本号（例如 0.0.61，不带 v）'
+        required: true
+        type: string
 
+# 手动补发与自动发布共用原队列，避免同时发布同一版本。
 concurrency:
   group: publish-${{ github.ref }}
-  # 后续不改版本的推送不会触发发布，不能让它中断正在发布的版本。
   cancel-in-progress: false
 
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
       id-token: write
-    
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      
+          persist-credentials: false
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: '22.x'
           registry-url: 'https://registry.npmjs.org'
-      
-      - name: Upgrade npm
-        run: npm install -g npm@10
-      
-      - name: Check version bump
+
+      - name: Check release version and npm registry
         id: check
         env:
           BEFORE_SHA: ${{ github.event.before }}
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          set -euo pipefail
-          # 合并及多提交推送应与推送前的 main 比较，HEAD^ 可能已经含有新版本。
-          if [[ -z "$BEFORE_SHA" || "$BEFORE_SHA" =~ ^0+$ ]]; then
-            echo "No previous main revision, skipping automatic publication."
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          PREV_VERSION=$(git show "${BEFORE_SHA}:package.json" | node -pe "JSON.parse(require('fs').readFileSync(0,'utf8')).version")
-          CUR_VERSION=$(node -pe "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")
-          echo "Previous version: $PREV_VERSION"
-          echo "Current version: $CUR_VERSION"
-          if [ "$PREV_VERSION" != "$CUR_VERSION" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
-          echo "version=$CUR_VERSION" >> "$GITHUB_OUTPUT"
-      
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process';
+          import { appendFileSync, readFileSync } from 'node:fs';
+
+          const { GITHUB_EVENT_NAME, BEFORE_SHA, REQUESTED_VERSION, GITHUB_OUTPUT } = process.env;
+          const { name, version } = JSON.parse(readFileSync('package.json', 'utf8'));
+          const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'));
+          if (name !== 'grpc-libp2p-client' || !version || version !== lock.version || version !== lock.packages[''].version) {
+            throw new Error('Check the package name and versions in package.json and package-lock.json');
+          }
+
+          function skip(reason) {
+            console.log('::notice::' + reason);
+            appendFileSync(GITHUB_OUTPUT, 'publish=false\n');
+            process.exit(0);
+          }
+
+          if (GITHUB_EVENT_NAME === 'workflow_dispatch') {
+            if (REQUESTED_VERSION !== version) throw new Error('Enter the current version ' + version + ' without a v prefix');
+          } else {
+            // 多提交推送应与推送前的 main 比较，HEAD^ 可能已经含有新版本。
+            if (!BEFORE_SHA || /^0+$/.test(BEFORE_SHA)) skip('No previous main revision');
+            const previous = execFileSync('git', ['show', BEFORE_SHA + ':package.json'], { encoding: 'utf8' });
+            if (JSON.parse(previous).version === version) skip('Package version unchanged');
+          }
+
+          // 只有 npm 成功返回了该包的版本清单，才能确定当前版本尚未发布。
+          const response = await fetch('https://registry.npmjs.org/' + name, { signal: AbortSignal.timeout(30000) });
+          if (!response.ok) throw new Error('npm registry returned HTTP ' + response.status);
+          const pkg = await response.json();
+          if (pkg.name !== name || !pkg.versions || !Object.hasOwn(pkg.versions, pkg['dist-tags']?.latest)) {
+            throw new Error('Invalid npm registry metadata');
+          }
+          if (Object.hasOwn(pkg.versions, version)) skip(name + '@' + version + ' already published');
+          console.log('Preparing ' + name + '@' + version);
+          appendFileSync(GITHUB_OUTPUT, 'publish=true\nversion=' + version + '\n');
+          NODE
+
       - name: Install deps and build
-        if: steps.check.outputs.changed == 'true'
+        if: steps.check.outputs.publish == 'true'
         run: |
-          npm ci
+          npm install -g npm@10
+          npm ci --strict-peer-deps
           npm test
           npm run build
           node verify-esm.mjs
-      
+
       - name: Publish to npm
-        if: steps.check.outputs.changed == 'true'
+        if: steps.check.outputs.publish == 'true'
         run: npm publish --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-      
+
       - name: Create GitHub Release
-        if: steps.check.outputs.changed == 'true'
-        uses: softprops/action-gh-release@v1
-        with:
-          tag_name: v${{ steps.check.outputs.version }}
-          name: v${{ steps.check.outputs.version }}
-          body: Release ${{ steps.check.outputs.version }}
-          draft: false
-          prerelease: false
+        if: steps.check.outputs.publish == 'true'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --notes "Release $VERSION"
